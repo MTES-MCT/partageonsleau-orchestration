@@ -6,7 +6,7 @@ import test from 'node:test'
 import express from 'express'
 import {createDeclarationWebhook} from './declaration-webhook.js'
 
-await test('limite les échecs avant le traitement, accepte les envois signés et isole les sources derrière le proxy', async (t) => {
+void test('limite les échecs avant le traitement, accepte les envois signés et isole les sources derrière le proxy', async (t) => {
   const secret = 'local-test-only'
   const calls: string[] = []
   const app = express()
