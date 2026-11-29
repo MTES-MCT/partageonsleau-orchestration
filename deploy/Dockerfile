@@ -25,6 +25,8 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV NODE_OPTIONS=--use-openssl-ca
 ENV PORT=4000
+ARG PLE_WEBHOOK_BEHIND_PROXY=0
+ENV PLE_WEBHOOK_BEHIND_PROXY=$PLE_WEBHOOK_BEHIND_PROXY
 
 RUN apk add --no-cache dumb-init ca-certificates \
   && rm -rf /usr/local/lib/node_modules/npm /opt/yarn-* \

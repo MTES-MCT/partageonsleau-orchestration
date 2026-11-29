@@ -57,6 +57,7 @@ Copier `.env.example` vers `.env` et renseigner les variables.
 | `PLE_BASE_URL` | URL de base de l’API PLE |
 | `CLIENT_ID` / `CLIENT_SECRET` | Identifiants du compte de service PLE, échangés contre un jeton opaque |
 | `PLE_WEBHOOK_SECRET` | Secret HMAC pour valider `X-PLE-Signature` sur `/hooks/declarations` |
+| `PLE_WEBHOOK_BEHIND_PROXY` | Réglé à `1` par les images déployées derrière l’entrée Scaleway. En accès direct, laisser à `0` pour utiliser l’adresse de la connexion. |
 | `WILLIE_API_TOKEN` | Bearer pour l’API Willie |
 | `ORANGE_LIVE_OBJECTS_API_KEY` | Clé API Orange Live Objects |
 | `EVELER_API_IDENTIFIER` / `EVELER_API_SECRET` | Identifiants secrets Eveler ; leur présence active les points Eveler du pull quotidien |
@@ -105,6 +106,8 @@ CI et le déploiement, voir le
 |---------|--------|-------------|
 | `GET` | `/health` | Santé du service (`{ ok: true }`) |
 | `POST` | `/hooks/declarations` | Webhook PLE : corps `{ "event": "declaration.uploaded", "declarationId": "..." }`, en-tête `X-PLE-Signature` (HMAC-SHA256 hex du corps brut, secret `PLE_WEBHOOK_SECRET`) |
+
+Le webhook limite à 120 les requêtes échouées ou en cours par minute, par adresse source et par instance. Les livraisons réussies libèrent leur place. Une réponse HTTP 429 indique le délai de reprise dans `Retry-After`.
 
 ## Files et planification
 

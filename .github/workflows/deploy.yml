@@ -75,10 +75,13 @@ jobs:
           file: ./deploy/Dockerfile
           platforms: linux/amd64
           build-args: |
+            PLE_WEBHOOK_BEHIND_PROXY=1
             ENV_NAME=${{ env.IMAGE_TAG }}
           push: true
           tags: |
             ${{ env.SCW_REGISTRY_ENDPOINT }}/${{ env.SCW_IMAGE_NAME }}:prod-${{ github.sha }}
+          # Refresh Alpine security packages even when the Node image digest is unchanged.
+          no-cache-filters: base
           cache-from: type=gha,scope=orchestration-prod
           cache-to: type=gha,mode=max,scope=orchestration-prod
 
