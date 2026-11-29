@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import * as XLSX from 'xlsx'
+import type {WorkBook} from 'xlsx'
+import XLSX from './xlsx.js'
 import {
   ConflictPolicy,
   Granularity,
@@ -79,7 +80,7 @@ type AquasysRowInput = {
 }
 
 type AquasysWorkbookReadResult = {
-  workbook: XLSX.WorkBook
+  workbook: WorkBook
   fallbackToFirstSheet: boolean
 }
 

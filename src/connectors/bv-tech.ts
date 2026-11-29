@@ -1,4 +1,4 @@
-import xlsx from 'xlsx'
+import xlsx from './xlsx.js'
 import {BaseConnector} from './base-connector.js'
 import {
   ConflictPolicy,

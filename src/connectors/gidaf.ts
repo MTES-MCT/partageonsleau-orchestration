@@ -1,6 +1,7 @@
 import path from 'node:path'
 import moment from 'moment'
-import xlsx, {type Range, type WorkSheet} from 'xlsx'
+import type {Range, WorkSheet} from 'xlsx'
+import xlsx from './xlsx.js'
 import {BaseConnector} from './base-connector.js'
 import {
   ConflictPolicy,

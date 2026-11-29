@@ -8,7 +8,7 @@ if (dsn) {
   Sentry.init({
     dsn,
     environment: process.env.SENTRY_ENV ?? 'development',
-    sendDefaultPii: true,
+    dataCollection: {userInfo: true, frameContextLines: 7},
     enableLogs: true,
     tracesSampleRate: 1,
     profileLifecycle: 'trace',

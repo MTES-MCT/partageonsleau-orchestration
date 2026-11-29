@@ -2,7 +2,7 @@ FROM node:24-bookworm-slim AS builder
 
 WORKDIR /app
 
-COPY package*.json ./
+COPY package*.json .npmrc ./
 RUN npm ci
 
 COPY tsconfig.json ./
@@ -19,6 +19,8 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV NODE_OPTIONS=--use-openssl-ca
 ENV PORT=4000
+ARG PLE_WEBHOOK_BEHIND_PROXY=0
+ENV PLE_WEBHOOK_BEHIND_PROXY=$PLE_WEBHOOK_BEHIND_PROXY
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends dumb-init ca-certificates \
