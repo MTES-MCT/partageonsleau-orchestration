@@ -691,16 +691,36 @@ async function getServiceAccountToken(): Promise<string> {
   return token
 }
 
-async function getDeclarationProcessingContext(
+class DeclarationWithdrawnError extends Error {}
+
+async function assertProcessingResponse(response: Response, operation: string) {
+  if (response.ok) return
+  if (response.status === 410) {
+    const body: unknown = await response.json().catch(() => undefined)
+    if (
+      isObjectRecord(body) &&
+      isObjectRecord(body.data) &&
+      body.data.code === 'DECLARATION_WITHDRAWN'
+    ) {
+      throw new DeclarationWithdrawnError()
+    }
+  }
+  throw new Error(
+    `[process-declaration] ${operation} failed with status ${response.status}`,
+  )
+}
+
+async function fetchProcessingContext(
   declarationId: string,
   token: string,
-): Promise<DeclarationProcessingContext> {
+  statusOnly = false,
+): Promise<Response> {
   const pleBaseUrl = getRequiredEnv('PLE_BASE_URL')
 
   const response = await fetch(
     `${pleBaseUrl}/service-accounts/declarations/${encodeURIComponent(
       declarationId,
-    )}/processing-context`,
+    )}/processing-context${statusOnly ? '?statusOnly=true' : ''}`,
     {
       headers: {
         Accept: 'application/json',
@@ -709,11 +729,15 @@ async function getDeclarationProcessingContext(
     },
   )
 
-  if (!response.ok) {
-    throw new Error(
-      `[process-declaration] GET declaration processing context failed with status ${response.status}: ${await response.text()}`,
-    )
-  }
+  await assertProcessingResponse(response, 'GET declaration processing context')
+  return response
+}
+
+async function getDeclarationProcessingContext(
+  declarationId: string,
+  token: string,
+): Promise<DeclarationProcessingContext> {
+  const response = await fetchProcessingContext(declarationId, token)
 
   const body: unknown = await response.json()
 
@@ -732,6 +756,8 @@ async function getDeclarationProcessingContext(
   return body.data
 }
 
+class DeclarationFileUnavailableError extends Error {}
+
 async function downloadFileToTemporary(parameters: {
   file: DeclarationFile
   directory: string
@@ -741,7 +767,10 @@ async function downloadFileToTemporary(parameters: {
   const response = await fetch(file.url)
 
   if (!response.ok) {
-    throw new Error(
+    const DownloadError = [403, 404, 410].includes(response.status)
+      ? DeclarationFileUnavailableError
+      : Error
+    throw new DownloadError(
       `[process-declaration] Download failed for ${file.filename} with status ${response.status}`,
     )
   }
@@ -988,11 +1017,7 @@ async function postIngestionResult(parameters: {
     },
   )
 
-  if (!response.ok) {
-    throw new Error(
-      `[process-declaration] POST declaration ingest failed with status ${response.status}: ${await response.text()}`,
-    )
-  }
+  await assertProcessingResponse(response, 'POST declaration ingest')
 }
 
 export function buildReunionBatchPlan(
@@ -1123,6 +1148,7 @@ export async function processNativeDeclarationFiles(
 }
 
 type ProcessDeclarationResult = {
+  withdrawn?: true
   declarationId: string
   declarationCode: string | undefined
   seriesCount: number
@@ -1130,6 +1156,26 @@ type ProcessDeclarationResult = {
 }
 
 export async function processDeclaration(
+  declarationIdentifier: string,
+): Promise<ProcessDeclarationResult> {
+  try {
+    return await processActiveDeclaration(declarationIdentifier)
+  } catch (error) {
+    if (!(error instanceof DeclarationWithdrawnError)) throw error
+    console.log(
+      `[process-declaration] Declaration ${declarationIdentifier} withdrawn`,
+    )
+    return {
+      withdrawn: true,
+      declarationId: declarationIdentifier,
+      declarationCode: undefined,
+      seriesCount: 0,
+      errorCount: 0,
+    }
+  }
+}
+
+async function processActiveDeclaration(
   declarationIdentifier: string,
 ): Promise<ProcessDeclarationResult> {
   console.log(
@@ -1194,6 +1240,12 @@ export async function processDeclaration(
       seriesCount: result.data?.series.length ?? 0,
       errorCount: result.errors.length,
     }
+  } catch (error) {
+    // Removed objects and expired links can have the same storage status. Only the API can confirm withdrawal.
+    if (error instanceof DeclarationFileUnavailableError) {
+      await fetchProcessingContext(declaration.id, token, true)
+    }
+    throw error
   } finally {
     await rm(temporaryDirectory, {
       recursive: true,
