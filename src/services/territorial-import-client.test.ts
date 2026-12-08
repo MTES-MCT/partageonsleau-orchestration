@@ -29,6 +29,7 @@ void test('contrat territorial : authentification, ticket de site, mode, accusé
   }
   const volumeImpact = {incoming: 0, replaced: 0, difference: 0}
   let badReceipt = false
+  let volumeImpactByFlow: unknown
   let authCalls = 0
   let expireToken = true
   t.mock.method(globalThis, 'fetch', (input: string, init: RequestInit) => {
@@ -87,6 +88,7 @@ void test('contrat territorial : authentification, ticket de site, mode, accusé
         dryRun: badReceipt ? false : true,
         counts,
         volumeImpact,
+        volumeImpactByFlow,
         issues: [],
       }),
     )
@@ -99,6 +101,14 @@ void test('contrat territorial : authentification, ticket de site, mode, accusé
   const receipt = await api.ingest(batch)
   assert.equal(authCalls, 2)
   assert.deepEqual(receipt, {counts, volumeImpact, issues: []})
+  volumeImpactByFlow = {PRELEVEMENT: volumeImpact, REJET: volumeImpact}
+  assert.deepEqual(
+    (await api.ingest(batch)).volumeImpactByFlow,
+    volumeImpactByFlow,
+  )
+  volumeImpactByFlow = {PRELEVEMENT: volumeImpact}
+  await assert.rejects(api.ingest(batch), /non confirmée/u)
+  volumeImpactByFlow = undefined
   badReceipt = true
   await assert.rejects(api.ingest(batch), /non confirmée/u)
 })

@@ -8,6 +8,7 @@ import {
   type GidafCounts,
   type GidafReceipt,
   type GidafVolumeImpact,
+  type GidafVolumeImpactByFlow,
 } from '../services/territorial-import-client.js'
 
 export const BLV_ZONE = 'sage-SAGE06025'
@@ -18,6 +19,7 @@ type Summary = {
   status: Record<string, number>
   counts: GidafCounts
   volumeImpact: GidafVolumeImpact
+  volumeImpactByFlow?: GidafVolumeImpactByFlow
   sitesRequested: number | null
   sitesInZone: number
   discoveryIssueReasons: Record<string, number>
@@ -101,7 +103,14 @@ function addReceipt(summary: Summary, receipt: GidafReceipt) {
   }
   for (const key of ['incoming', 'replaced', 'difference'] as const) {
     summary.volumeImpact[key] += receipt.volumeImpact[key]
+    if (summary.volumeImpactByFlow && receipt.volumeImpactByFlow) {
+      for (const flow of ['PRELEVEMENT', 'REJET'] as const)
+        summary.volumeImpactByFlow[flow][key] +=
+          receipt.volumeImpactByFlow[flow][key]
+    }
   }
+  // An older API receipt has no breakdown. Keep the aggregate rather than publish partial totals.
+  if (!receipt.volumeImpactByFlow) delete summary.volumeImpactByFlow
   summary.ingestionIssues += receipt.issues.length
 }
 
@@ -112,6 +121,10 @@ function newSummary({zone, year}: GidafTarget): Summary {
     status: {},
     counts: {establishments: {}, points: {}, exploitations: {}, measures: {}},
     volumeImpact: {incoming: 0, replaced: 0, difference: 0},
+    volumeImpactByFlow: {
+      PRELEVEMENT: {incoming: 0, replaced: 0, difference: 0},
+      REJET: {incoming: 0, replaced: 0, difference: 0},
+    },
     sitesRequested: null,
     sitesInZone: 0,
     discoveryIssueReasons: {},

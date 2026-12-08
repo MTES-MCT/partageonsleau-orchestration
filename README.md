@@ -120,6 +120,8 @@ Les workers tournent dans le même processus que le serveur HTTP (concurrence **
 
 Le job `pull-gidaf-pdo` demande à PE les ICPE Géorisques du territoire, puis récupère auprès de GIDAF le classeur annuel PDO de chaque établissement. Le connecteur historique `gidaf` traite les fichiers « Cadres » et « Prélèvements » déposés manuellement.
 
+Sur un point de rejet aval, le paramètre SANDRE 1552 « Volume moyen journalier » exprimé en m³/j donne un volume en m³ pour chaque jour de la période, bornes incluses. Une moyenne de 848 m³/j du 1er au 31 janvier donne 31 volumes de 848 m³, soit 26 288 m³. Chaque volume conserve les dates de la période source. Une date isolée couvre un seul jour.
+
 **Simulation sur le SAGE Bièvre–Liers–Valloire**
 
 ```sh

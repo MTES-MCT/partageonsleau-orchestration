@@ -12,6 +12,7 @@ type Measure = Period & {
   value: number
   unit: 'm3'
   meter?: string
+  dailyRatePeriod?: Period
 }
 type RawReading = {
   sourceRow: number
@@ -242,10 +243,17 @@ const indexLabels = new Set([
 const withdrawalLabels = new Set(["volume d'eau preleve", 'volume preleve'])
 const dischargeLabels = new Set(["volume d'eau rejete", 'volume rejete'])
 
-function classify(parameter: string, code: string, flow: Flow) {
-  const name = label(parameter)
-  if (code === '1552' || name === 'volume moyen journalier')
-    return 'DAILY_AVERAGE'
+function classify(
+  name: string,
+  code: string,
+  flow: Flow,
+  dailyAverage: boolean,
+) {
+  if (dailyAverage) {
+    if (code !== '1552' || name !== 'volume moyen journalier')
+      return 'PARAMETER_CONFLICT'
+    return flow === 'REJET' ? 'DAILY_AVERAGE' : 'FLOW_CONFLICT'
+  }
   if (code === '8266' && !withdrawalLabels.has(name))
     return 'PARAMETER_CONFLICT'
   if (withdrawalLabels.has(name))
@@ -296,17 +304,24 @@ function addResult(
     ...(period ?? {sourcePeriod: text(sourcePeriod)}),
     ...(meter && {meter}),
   }
-  const type = classify(parameter, parameterCode, point.flowType)
+  const name = label(parameter)
+  const dailyAverage =
+    parameterCode === '1552' || name === 'volume moyen journalier'
+  const type = classify(name, parameterCode, point.flowType, dailyAverage)
   if (type === 'index' && !meter) {
     point.detail.push({...raw, reason: 'MISSING_METER'})
     return
   }
-  if (type === 'DAILY_AVERAGE' || type === 'UNKNOWN_PARAMETER') {
+  if (
+    type === 'UNKNOWN_PARAMETER' ||
+    (dailyAverage && point.flowType === 'PRELEVEMENT')
+  ) {
     point.detail.push({...raw, reason: type})
     return
   }
   let reason
-  if (type !== 'volume' && type !== 'index') reason = type
+  if (type !== 'volume' && type !== 'index' && type !== 'DAILY_AVERAGE')
+    reason = type
   else if (!period || (type === 'index' && period.start !== period.end))
     reason = 'INVALID_PERIOD'
   else if (
@@ -314,10 +329,30 @@ function addResult(
     !period.end.startsWith(`${year}-`)
   )
     reason = 'OUTSIDE_YEAR'
-  else if (unit !== 'm3') reason = 'UNSUPPORTED_UNIT'
+  else if (unit !== (dailyAverage ? 'm3/j' : 'm3')) reason = 'UNSUPPORTED_UNIT'
   else if (value === null || value < 0) reason = 'INVALID_VALUE'
-  else {
-    point.measures.push({...raw, type, value, ...period, unit})
+  else if (type === 'DAILY_AVERAGE') {
+    point.detail.push({...raw, reason: 'DAILY_DISCHARGE_DISTRIBUTED'})
+    const last = Date.parse(period.end)
+    for (
+      let timestamp = Date.parse(period.start);
+      timestamp <= last;
+      timestamp += 86_400_000
+    ) {
+      const day = new Date(timestamp).toISOString().slice(0, 10)
+      point.measures.push({
+        ...raw,
+        type: 'volume',
+        value,
+        start: day,
+        end: day,
+        unit: 'm3',
+        dailyRatePeriod: period,
+      })
+    }
+    return
+  } else {
+    point.measures.push({...raw, type, value, ...period, unit: 'm3'})
     return
   }
   point.detail.push({...raw, reason})
@@ -332,13 +367,22 @@ function fullMonth({start, end}: Period) {
   return next.getUTCDate() === 1
 }
 
+function compareSourcePeriods(a?: Period, b?: Period) {
+  if (!a || !b) return Number(Boolean(a)) - Number(Boolean(b))
+  const duration = (p: Period) => Date.parse(p.end) - Date.parse(p.start)
+  return duration(a) - duration(b) || a.start.localeCompare(b.start)
+}
+
 function selectMeasures(point: Point, issues: Issue[]): Measure[] {
   const seen = new Map<string, number>()
   const last = new Map<string, Period>()
   const selected: Measure[] = []
   // Longer intervals sort first for an identical starting day, including month day 1.
   point.measures.sort(
-    (a, b) => a.start.localeCompare(b.start) || b.end.localeCompare(a.end),
+    (a, b) =>
+      a.start.localeCompare(b.start) ||
+      b.end.localeCompare(a.end) ||
+      compareSourcePeriods(a.dailyRatePeriod, b.dailyRatePeriod),
   )
   for (const measure of point.measures) {
     const {type, start, end, value, meter} = measure
@@ -365,7 +409,17 @@ function selectMeasures(point: Point, issues: Issue[]): Measure[] {
       continue
     }
     last.set(series, measure)
-    selected.push({type, start, end, value, unit: 'm3', ...(meter && {meter})})
+    selected.push({
+      type,
+      start,
+      end,
+      value,
+      unit: 'm3',
+      ...(meter && {meter}),
+      ...(measure.dailyRatePeriod && {
+        dailyRatePeriod: measure.dailyRatePeriod,
+      }),
+    })
   }
   return selected
 }

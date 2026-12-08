@@ -58,7 +58,7 @@ void test('PDO : conserve le mois, les zéros et les index avec compteur ; disti
     ['Puits', '03/01/2026', 'Volume prélevé', 8266, 2, 'm³'],
     ['Puits', '01/02/2026', 'Volume prélevé', 8266, 0, 'm³'],
     ['Sortie', '01/02/2026', "Volume d'eau rejeté", '', 12, 'm³'],
-    ['Sortie', '01/02/2026', 'Volume moyen journalier', 1552, 3, 'm³/j'],
+    ['Sortie', '04/02/2026', 'Volume moyen journalier', 1552, 3, 'm³/j'],
     ['Sortie', '02/02/2026', 'Index compteur', '', 100, 'm³', 'C1'],
     ['Sortie', '03/02/2026', 'Index compteur', '', 105, 'm³'],
   ])
@@ -92,11 +92,112 @@ void test('PDO : conserve le mois, les zéros et les index avec compteur ; disti
     [
       ['volume', 12, undefined],
       ['index', 100, 'C1'],
+      ['volume', 3, undefined],
     ],
   )
   assert.deepEqual(
     r.detail.map((row) => row.reason),
-    ['DAILY_AVERAGE', 'MISSING_METER'],
+    ['DAILY_DISCHARGE_DISTRIBUTED', 'MISSING_METER'],
+  )
+})
+
+void test('PDO : rejets journaliers sur les seules dates couvertes, doublons inclus une seule fois', () => {
+  const avg = 'Volume moyen journalier'
+  const {
+    points: [, point],
+    issues,
+  } = parseGidafPdoWorkbook(
+    workbook([
+      ['Sortie', '01/01/2026 au 31/01/2026', avg, 1552, 848, 'm³/j'],
+      ['Sortie', '31/01/2026', avg, '1552', 848, 'm3/j'],
+      ['Sortie', '30/01/2026', 'Volume rejeté', '', 848, 'm3'],
+      ['Sortie', '03/02/2026', avg, 1552, 0, 'm3/j'],
+    ]),
+    code,
+    year,
+  )
+  assert.deepEqual(issues, [])
+  assert.equal(point.measures.length, 32)
+  assert.equal(
+    point.measures.reduce((sum, day) => sum + day.value, 0),
+    26_288,
+  )
+  for (const [i, row] of point.measures.slice(0, 31).entries()) {
+    const day = '2026-01-' + String(i + 1).padStart(2, '0')
+    const expectedPeriod =
+      i === 30
+        ? {start: day, end: day}
+        : {start: '2026-01-01', end: '2026-01-31'}
+    assert.deepEqual(row, {
+      type: 'volume',
+      value: 848,
+      start: day,
+      end: day,
+      unit: 'm3',
+      ...(i !== 29 && {dailyRatePeriod: expectedPeriod}),
+    })
+  }
+  assert.deepEqual(point.measures.at(-1), {
+    type: 'volume',
+    value: 0,
+    start: '2026-02-03',
+    end: '2026-02-03',
+    unit: 'm3',
+    dailyRatePeriod: {start: '2026-02-03', end: '2026-02-03'},
+  })
+  assert.equal(
+    point.detail.filter((row) => row.reason === 'DUPLICATE').length,
+    2,
+  )
+  assert.deepEqual(point.detail[0], {
+    sourceRow: 2,
+    parameter: avg,
+    parameterCode: '1552',
+    unit: 'm3/j',
+    value: 848,
+    start: '2026-01-01',
+    end: '2026-01-31',
+    reason: 'DAILY_DISCHARGE_DISTRIBUTED',
+  })
+})
+
+void test('PDO : vérifie direction, unité, code, dates et valeurs concurrentes du rejet moyen', () => {
+  const avg = 'Volume moyen journalier'
+  const {
+    points: [withdrawal, discharge],
+    issues,
+  } = parseGidafPdoWorkbook(
+    workbook([
+      ['Puits', '01/03/2026', avg, 1552, 10, 'm3/j'],
+      ['Puits', '01/03/2026', 'Volume prélevé', 8266, 12, 'm3'],
+      ['Sortie', '01/03/2026', avg, 1552, 10, 'm3'],
+      ['Sortie', '01/03/2026', avg, 8266, 10, 'm3/j'],
+      ['Sortie', '01/03/2026', 'Volume rejeté', 1552, 10, 'm3/j'],
+      ['Sortie', '02/03/2026 au 01/03/2026', avg, 1552, 10, 'm3/j'],
+      ['Sortie', '31/12/2025 au 01/01/2026', avg, 1552, 10, 'm3/j'],
+      ['Sortie', '01/03/2026 au 03/03/2026', avg, 1552, 10, 'm3/j'],
+      ['Sortie', '03/03/2026', 'Volume rejeté', '', 11, 'm3'],
+    ]),
+    code,
+    year,
+  )
+  assert.equal(withdrawal.reliable, true)
+  assert.equal(withdrawal.detail[0].reason, 'FLOW_CONFLICT')
+  assert.deepEqual(
+    withdrawal.measures.map((row) => row.value),
+    [12],
+  )
+  assert.equal(discharge.reliable, false)
+  assert.deepEqual(
+    issues.map((issue) => issue.code),
+    [
+      'UNSUPPORTED_UNIT',
+      'PARAMETER_CONFLICT',
+      'PARAMETER_CONFLICT',
+      'INVALID_PERIOD',
+      'OUTSIDE_YEAR',
+      'CONFLICTING_VALUES',
+    ],
   )
 })
 

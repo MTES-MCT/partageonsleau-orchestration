@@ -34,6 +34,10 @@ const receipt: GidafReceipt = {
     measures: {created: 1},
   },
   volumeImpact: {incoming: 30, replaced: 10, difference: 20},
+  volumeImpactByFlow: {
+    PRELEVEMENT: {incoming: 20, replaced: 10, difference: 10},
+    REJET: {incoming: 10, replaced: 0, difference: 10},
+  },
   issues: [],
 }
 
@@ -123,6 +127,10 @@ void test('classeurs et absences transmis, ingestion séquentielle, reprise des 
   assert.deepEqual(done.pending, [])
   assert.equal(done.summaries[0].counts.measures.created, 7)
   assert.equal(done.summaries[0].volumeImpact.difference, 140)
+  assert.deepEqual(done.summaries[0].volumeImpactByFlow, {
+    PRELEVEMENT: {incoming: 140, replaced: 70, difference: 70},
+    REJET: {incoming: 70, replaced: 0, difference: 70},
+  })
 })
 
 void test('toutes les ICPE doivent refuser le millésime avant de le déclarer indisponible', async () => {

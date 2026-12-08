@@ -12,9 +12,14 @@ export type GidafVolumeImpact = Record<
   'incoming' | 'replaced' | 'difference',
   number
 >
+export type GidafVolumeImpactByFlow = Record<
+  'PRELEVEMENT' | 'REJET',
+  GidafVolumeImpact
+>
 export type GidafReceipt = {
   counts: GidafCounts
   volumeImpact: GidafVolumeImpact
+  volumeImpactByFlow?: GidafVolumeImpactByFlow
   issues: unknown[]
 }
 export type GidafBatch = {
@@ -52,6 +57,10 @@ function impact(value: unknown): value is GidafVolumeImpact {
       Number.isFinite(value[key]),
     )
   )
+}
+
+function impactByFlow(value: unknown): value is GidafVolumeImpactByFlow {
+  return record(value) && impact(value.PRELEVEMENT) && impact(value.REJET)
 }
 
 export class TerritorialImportClient {
@@ -168,6 +177,8 @@ export class TerritorialImportClient {
       result.status !== batch.status ||
       !counts(result.counts) ||
       !impact(result.volumeImpact) ||
+      (result.volumeImpactByFlow !== undefined &&
+        !impactByFlow(result.volumeImpactByFlow)) ||
       !Array.isArray(result.issues)
     ) {
       throw new Error('GIDAF PDO : réception du lot non confirmée par PE.')
@@ -175,6 +186,9 @@ export class TerritorialImportClient {
     return {
       counts: result.counts,
       volumeImpact: result.volumeImpact,
+      ...(result.volumeImpactByFlow && {
+        volumeImpactByFlow: result.volumeImpactByFlow,
+      }),
       issues: result.issues,
     }
   }
