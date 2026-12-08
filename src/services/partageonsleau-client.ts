@@ -564,15 +564,23 @@ export class PartageonsLeauClient {
   }
 
   /** JWT compte service (Bearer pour `/me/*` et `connectors/ingest`). */
-  async getServiceAccountToken(serviceAccount: string): Promise<string> {
+  async getServiceAccountToken(
+    serviceAccount: string,
+    sanitized = false,
+  ): Promise<string> {
     if (!this.isApiConfigured()) {
       return `mock-sa-token:${serviceAccount}`
     }
 
-    const response = await this.postJson('/service-accounts/token', {
-      clientId: this.clientId,
-      clientSecret: this.clientSecret,
-    })
+    const response = await this.postJson(
+      '/service-accounts/token',
+      {
+        clientId: this.clientId,
+        clientSecret: this.clientSecret,
+      },
+      undefined,
+      sanitized,
+    )
 
     if (!isRecord(response)) {
       throw new Error(

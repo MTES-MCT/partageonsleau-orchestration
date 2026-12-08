@@ -116,6 +116,24 @@ Le webhook limite à 120 les requêtes échouées ou en cours par minute, par ad
 
 Les workers tournent dans le même processus que le serveur HTTP (concurrence **1** par file).
 
+### GIDAF PDO
+
+Le job `pull-gidaf-pdo` demande à PE les ICPE Géorisques du territoire, puis récupère auprès de GIDAF le classeur annuel PDO de chaque établissement. Le connecteur historique `gidaf` traite les fichiers « Cadres » et « Prélèvements » déposés manuellement.
+
+**Simulation sur le SAGE Bièvre–Liers–Valloire**
+
+```sh
+npm run gidaf:pdo -- --env-file .env --zone sage-SAGE06025 --annee 2026
+```
+
+L’option `--sortie bilan.json` conserve le bilan dans un nouveau fichier après la collecte. Le JSON précise le mode (`dry-run` ou `apply`), la répartition des anomalies Géorisques par motif et distingue les classeurs traités, les sites inconnus de GIDAF, les sites sans analyse et les années indisponibles. Il indique les créations et corrections prévues par PE et leur incidence en m³. Les erreurs techniques laissent une entrée dans `pending` et entraînent un code de sortie non nul. Pour rejouer une ICPE, ajouter `--site 0010400024`. Cette option peut être répétée. Pour enregistrer les résultats sur l’API ciblée par `PLE_BASE_URL`, ajouter `--apply`. La commande fonctionne également sans Redis.
+
+Avant la première activation, autoriser le compte de service sur la zone dans PE et vérifier depuis le conteneur de l’orchestrateur qu’une simulation sur un établissement connu renvoie un classeur. L’API GIDAF vérifie l’IP de sortie. L’authentification PE utilise `CLIENT_ID` et `CLIENT_SECRET`.
+
+La planification est désactivée par défaut. Avec `GIDAF_PDO_ENABLED=true`, le worker applique la collecte à 5 h 15 (Europe/Paris) sur les zones de `GIDAF_PDO_ZONES` (codes ou UUID séparés par des virgules, BLV par défaut). Le dimanche, il relit également l’année précédente si le fournisseur la propose. Avec une sélection explicite de workers, inclure `pull-gidaf-pdo` dans `WORKER_JOBS`.
+
+Les téléchargements sont limités à trois simultanés et quatre départs par seconde. Chaque établissement est acquitté par PE avant d’être compté. Le statut « année indisponible » est contrôlé pour chaque établissement de la sélection. Lors d’un nouvel essai BullMQ, le job reprend les sites restants. Un quota GIDAF persistant suspend le passage. Le délai de reprise annoncé par le fournisseur est respecté. Les trente derniers bilans quotidiens sont consultables dans la file `pull-gidaf-pdo` de Bull Board, pendant trente jours au maximum. Un classeur manquant ou illisible ne retire aucune mesure déjà enregistrée.
+
 ### Rives et Eaux (Calypso)
 
 Le job dédié `pull-rives-et-eaux` est désactivé par défaut. Il s'active avec
