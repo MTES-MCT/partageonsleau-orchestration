@@ -128,7 +128,13 @@ npm run gidaf:pdo -- --env-file .env --zone sage-SAGE06025 --annee 2026
 
 L’option `--sortie bilan.json` conserve le bilan dans un nouveau fichier après la collecte. Le JSON précise le mode (`dry-run` ou `apply`), la répartition des anomalies Géorisques par motif et distingue les classeurs traités, les sites inconnus de GIDAF, les sites sans analyse et les années indisponibles. Il indique les créations et corrections prévues par PE et leur incidence en m³. Les erreurs techniques laissent une entrée dans `pending` et entraînent un code de sortie non nul. Pour rejouer une ICPE, ajouter `--site 0010400024`. Cette option peut être répétée. Pour enregistrer les résultats sur l’API ciblée par `PLE_BASE_URL`, ajouter `--apply`. La commande fonctionne également sans Redis.
 
-Avant la première activation, autoriser le compte de service sur la zone dans PE et vérifier depuis le conteneur de l’orchestrateur qu’une simulation sur un établissement connu renvoie un classeur. L’API GIDAF vérifie l’IP de sortie. L’authentification PE utilise `CLIENT_ID` et `CLIENT_SECRET`.
+Dans l’image de l’orchestrateur, la commande compilée fonctionne directement avec Node et les variables de l’environnement. Pour vérifier l’accès du réseau de testing avant activation, utiliser cette commande de simulation dans un job ponctuel utilisant la même sortie réseau que le worker.
+
+```sh
+node dist/scripts/gidaf-pdo.js --zone sage-SAGE06025 --annee 2026 --site 0010400024 --dry-run
+```
+
+Autoriser au préalable le compte de service sur la zone dans PE. L’API GIDAF vérifie l’IP de sortie. L’authentification PE utilise `CLIENT_ID` et `CLIENT_SECRET`.
 
 La planification est désactivée par défaut. Avec `GIDAF_PDO_ENABLED=true`, le worker applique la collecte à 5 h 15 (Europe/Paris) sur les zones de `GIDAF_PDO_ZONES` (codes ou UUID séparés par des virgules, BLV par défaut). Le dimanche, il relit également l’année précédente si le fournisseur la propose. Avec une sélection explicite de workers, inclure `pull-gidaf-pdo` dans `WORKER_JOBS`.
 

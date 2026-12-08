@@ -14,6 +14,7 @@ RUN npm ci
 COPY tsconfig.json ./
 COPY index.ts ./
 COPY src ./src
+COPY scripts/gidaf-pdo.ts ./scripts/gidaf-pdo.ts
 
 RUN npm run build
 RUN npm prune --omit=dev
