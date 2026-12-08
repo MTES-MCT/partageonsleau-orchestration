@@ -5,12 +5,12 @@ import {
   assertRemoteOrchestrationIdle,
 } from './deployment-idle.js'
 
-function idleQueues(includeRives = false) {
+function idleQueues(...additionalNames: string[]) {
   return {
     queues: [
       'pull-updated-data',
       'process-declaration',
-      ...(includeRives ? ['pull-rives-et-eaux'] : []),
+      ...additionalNames,
     ].map((name) => ({
       name,
       counts: {active: 0, waiting: 0, prioritized: 0, delayed: 1},
@@ -20,7 +20,10 @@ function idleQueues(includeRives = false) {
 
 void test('deployment preflight accepts idle orchestration queues with delayed schedules', () => {
   assertOrchestrationQueuesIdle(idleQueues())
-  assertOrchestrationQueuesIdle(idleQueues(true))
+  assertOrchestrationQueuesIdle(idleQueues('pull-rives-et-eaux'))
+  assertOrchestrationQueuesIdle(
+    idleQueues('pull-rives-et-eaux', 'pull-gidaf-pdo'),
+  )
 })
 
 void test('deployment preflight rejects active, waiting or prioritized work', () => {
@@ -33,19 +36,19 @@ void test('deployment preflight rejects active, waiting or prioritized work', ()
   }
 })
 
-void test('deployment preflight also requires the optional Rives queue to be idle', () => {
-  for (const state of ['active', 'waiting', 'prioritized'] as const) {
-    const inventory = idleQueues(true)
-    inventory.queues[2].counts[state] = 1
-    assert.throws(() => {
-      assertOrchestrationQueuesIdle(inventory)
-    })
+void test('deployment preflight requires each optional provider queue to be idle', () => {
+  for (const name of ['pull-rives-et-eaux', 'pull-gidaf-pdo']) {
+    for (const state of ['active', 'waiting', 'prioritized'] as const) {
+      const inventory = idleQueues(name)
+      inventory.queues[2].counts[state] = 1
+      assert.throws(() => assertOrchestrationQueuesIdle(inventory))
+    }
   }
 })
 
 void test('deployment preflight refuses missing, duplicate and unrelated queues', () => {
   const queue = idleQueues().queues[0]
-  const rives = idleQueues(true).queues[2]
+  const rives = idleQueues('pull-rives-et-eaux').queues[2]
   for (const value of [
     undefined,
     {},

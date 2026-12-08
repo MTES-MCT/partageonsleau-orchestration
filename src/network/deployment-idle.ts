@@ -1,7 +1,8 @@
 import {Buffer} from 'node:buffer'
+import {JOBS} from '../queues/config.js'
 
 const requiredQueueNames = ['pull-updated-data', 'process-declaration']
-const queueNames = [...requiredQueueNames, 'pull-rives-et-eaux']
+const queueNames = new Set<string>(JOBS.map((job) => job.name))
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -17,7 +18,7 @@ export function assertOrchestrationQueuesIdle(value: unknown): void {
     if (
       !isRecord(queue) ||
       typeof queue.name !== 'string' ||
-      !queueNames.includes(queue.name) ||
+      !queueNames.has(queue.name) ||
       names.has(queue.name) ||
       !isRecord(queue.counts)
     ) {
