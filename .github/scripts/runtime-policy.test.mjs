@@ -14,9 +14,10 @@ test('Node is pinned consistently in local tooling, package engines and the immu
   assert.deepEqual(lockfile.packages[''].engines, manifest.engines)
 
   const dockerfile = read('deploy/Dockerfile')
-  const base = dockerfile.match(/^FROM node:(\d+\.\d+\.\d+)-alpine\d+\.\d+@sha256:[a-f0-9]{64} AS base$/m)
-  assert.ok(base, 'The Node base must be pinned by version and immutable digest')
-  assert.equal(base[1], nodeVersion)
+  assert.match(dockerfile, /^FROM alpine:\d+\.\d+@sha256:[a-f0-9]{64} AS alpine$/m)
+  const archive = dockerfile.match(/^ADD --checksum=sha256:[a-f0-9]{64} https:\/\/nodejs\.org\/dist\/v(\d+\.\d+\.\d+)\/node-v\1-linux-x64-musl\.tar\.xz \/node\.tar\.xz$/m)
+  assert.ok(archive, 'The official Node distribution must have a pinned version and checksum')
+  assert.equal(archive[1], nodeVersion)
 })
 
 test('The verified image smoke test rejects a runtime different from .nvmrc', () => {
