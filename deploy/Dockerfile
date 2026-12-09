@@ -1,5 +1,16 @@
-FROM node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
-RUN apk upgrade --no-cache && apk add --no-cache 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2'
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS alpine
+FROM alpine AS node_archive
+ADD --checksum=sha256:7b35d1d9da56face34504facaebbcdc8118cfcd691d20ae7cf23eeffac6fa595 https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64-musl.tar.xz /node.tar.xz
+
+FROM alpine AS base
+RUN --mount=type=bind,from=node_archive,source=/node.tar.xz,target=/tmp/node.tar.xz \
+    test "$(apk --print-arch)" = x86_64 \
+    && apk upgrade --no-cache \
+    && apk add --no-cache libstdc++ libatomic 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' \
+    && apk add --no-cache --virtual .extract-deps xz \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && apk del .extract-deps \
+    && node --version
 WORKDIR /app
 COPY package.json ./
 RUN npm install --global "$(node -p 'require("./package.json").packageManager')" --ignore-scripts --no-audit --no-fund
