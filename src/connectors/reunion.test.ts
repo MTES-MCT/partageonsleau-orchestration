@@ -138,6 +138,54 @@ void test('les apostrophes finales des heures ne changent pas les instants', () 
   assert.equal(reunionTime("24:00'"), undefined)
   assert.equal(reunionTime("12:00'junk"), undefined)
 })
+void test('jour et mois avec ou sans zéro initial restent strictement en ordre français', () => {
+  for (const date of [
+    "06/9/2026'",
+    '6/09/2026’',
+    '06/09/2026',
+    '6/9/2026',
+    '06/9/2026 07:21:29',
+  ])
+    assert.equal(reunionDate(date), '2026-09-06')
+  assert.equal(reunionDate('29/2/2024'), '2024-02-29')
+  for (const invalid of [
+    '29/2/2026',
+    '31/4/2026',
+    '0/09/2026',
+    '06/0/2026',
+    '09/13/2026',
+    '98/9/2024',
+    '118/9/2024',
+    '8,0/9/2024',
+    '06/9/26',
+    '06/9/2026 texte',
+  ])
+    assert.equal(reunionDate(invalid), undefined, invalid)
+  const workbook = multi(
+    [
+      {
+        parameter: 'température',
+        unit: '°C',
+        frequency: '15 minutes',
+        values: [19, 20],
+      },
+    ],
+    ["6/9/2026'", "06/9/2026'"],
+    ['7:06:29', '7:21:29'],
+  )
+  for (const historical of [false, true]) {
+    const result = parse(workbook, 'aep-zre', 'xlsx', historical)
+    assert.deepEqual(result.errors, [])
+    assert.deepEqual(
+      result.series[0].data.map((v) => [v.date, v.value, v.metadata.rawDate]),
+      [
+        ['2026-09-06T03:06:29.000Z', '19', "6/9/2026'"],
+        ['2026-09-06T03:21:29.000Z', '20', "06/9/2026'"],
+      ],
+    )
+  }
+})
+
 void test('les noms d’onglets ODS avec underscores gardent le point et les contrôles d’unité', () => {
   const workbook = multi([
     {parameter: 'volume prélevé', unit: 'm3', values: ['12']},
