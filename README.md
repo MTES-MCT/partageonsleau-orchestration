@@ -394,6 +394,15 @@ concerne les mêmes suivis sur des périodes complètes identiques. Une date
 répétée dans un classeur camion-citerne bloque le dépôt, y compris si les
 points concernés sont différents.
 
+Sur les nouveaux dépôts, un classeur multiparamètre doit contenir au moins
+une mesure exploitable. Les onglets ignorés et les colonnes écartées pour
+fréquence « autre » ne réservent aucun paramètre. Un onglet de fréquence
+inconnue doit être renommé. À partir de deux lignes, si une colonne déclarée
+est entièrement vide, chaque ligne sans remarque est signalée. Le signe
+moins typographique est conservé comme un signe négatif et les bornes du
+paramètre s’appliquent. Un volume camion-citerne hors des colonnes du modèle
+doit également porter un en-tête de point valide.
+
 ### Recette locale
 
 Pour la recette locale, préparer les configurations et le compte de service
