@@ -36,8 +36,11 @@ export type ReunionFileInput = {
   filename: string
   fileId?: string
   typeCode: string
+  /** Restricted to the offline DN import. Keep readable values and all diagnostics. */
+  historical?: boolean
 }
-export const REUNION_PARSER_VERSION = '1.0.2'
+export const REUNION_PARSER_VERSION = '2.0.0'
+export const REUNION_MAX_BYTES = 50_000_000
 const CAMION_TYPES = [
   'camion-citerne',
   'reunion-camion-citerne',
@@ -71,8 +74,8 @@ const camionPoints: Record<string, string> = {
 
 function cellValue(sheet: WorkSheet, row: number, column: number): unknown {
   const cell = sheet[XLSX.utils.encode_cell({r: row - 1, c: column - 1})] as
-    {v?: unknown} | undefined
-  return cell?.v
+    {v?: unknown; t?: string} | undefined
+  return cell?.t === 'e' ? 'Erreur Excel' : cell?.v
 }
 function text(value: unknown): string {
   if (value instanceof Date) return value.toISOString()
@@ -87,7 +90,7 @@ function isBlank(value: unknown): boolean {
 }
 function sourcePoint(value: unknown): string | undefined {
   const match = /^(\d+)(?:\s*(?:[|-]|\s)\s*.*)?$/.exec(text(value))
-  return match
+  return match && !/^0+$/.test(match[1])
     ? `reunion:DEP-974:point:${BigInt(match[1]).toString()}`
     : undefined
 }
@@ -127,62 +130,20 @@ function atCell(
   }
 }
 
-/** Keep identical duplicates once. Contradictory dates are entirely withheld for instruction. */
-function deduplicate(
-  values: NativeSeriesValue[],
+/** DN keeps the original instants. New files follow the precision of the template. */
+function duplicateKey(
+  series: NativeSeries,
+  value: NativeSeriesValue,
   input: ReunionFileInput,
-  context: Partial<ReunionParseError>,
-  errors: ReunionParseError[],
-): NativeSeriesValue[] {
-  const byPeriod = new Map<string, NativeSeriesValue[]>()
-  for (const value of values) {
-    const key = `${value.periodStart}/${value.periodEnd}`
-    const grouped = byPeriod.get(key)
-    if (grouped) grouped.push(value)
-    else byPeriod.set(key, [value])
-  }
-  const result: NativeSeriesValue[] = []
-  for (const grouped of byPeriod.values()) {
-    if (grouped.length === 1) {
-      result.push(grouped[0])
-      continue
-    }
-    if (new Set(grouped.map((value) => value.value)).size === 1) {
-      result.push({
-        ...grouped[0],
-        metadata: {...grouped[0].metadata, duplicates: grouped.slice(1)},
-      })
-      errors.push(
-        makeIssue(
-          input,
-          {
-            ...context,
-            severity: 'warning',
-            row: grouped[1].metadata.row,
-            cell: grouped[1].metadata.cell,
-          },
-          'DUPLICATE_IDENTICAL',
-          'Valeur identique répétée : conservée une seule fois.',
-        ),
-      )
-    } else {
-      for (const value of grouped)
-        errors.push(
-          makeIssue(
-            input,
-            {
-              ...context,
-              row: value.metadata.row,
-              cell: value.metadata.cell,
-              rawValue: value.value,
-            },
-            'DUPLICATE_CONFLICT',
-            'Plusieurs valeurs différentes pour la même date : valeurs à instruire.',
-          ),
-        )
-    }
-  }
-  return result.sort((a, b) => a.periodStart.localeCompare(b.periodStart))
+): string {
+  if (
+    input.historical ||
+    CAMION_TYPES.includes(input.typeCode) ||
+    ['1 second', 'irregular'].includes(series.frequency)
+  )
+    return value.periodStart + '/' + value.periodEnd
+  if (subDaily.has(series.frequency)) return value.periodStart.slice(0, 16)
+  return value.metadata.localDay as string
 }
 
 function finishSeries(
@@ -190,11 +151,33 @@ function finishSeries(
   series: NativeSeries,
   errors: ReunionParseError[],
 ): void {
-  series.data = deduplicate(
-    series.data,
-    input,
-    {sheet: text(series.metadata.sheet), seriesKey: series.seriesKey},
-    errors,
+  const seen = new Map<string, NativeSeriesValue>()
+  for (const value of series.data) {
+    const key = duplicateKey(series, value, input)
+    delete value.metadata.localDay
+    const first = seen.get(key)
+    if (!first) {
+      seen.set(key, value)
+      continue
+    }
+    const identical = first.value === value.value
+    errors.push(
+      makeIssue(
+        input,
+        {
+          sheet: text(series.metadata.sheet),
+          seriesKey: series.seriesKey,
+          ...atCell(value.metadata.row, Number(series.metadata.column)),
+          rawValue: value.value,
+          severity: 'warning',
+        },
+        identical ? 'DUPLICATE_IDENTICAL' : 'DUPLICATE_CONFLICT',
+        `Doublon ignoré. La première mesure en ${first.metadata.cell} est conservée.`,
+      ),
+    )
+  }
+  series.data = [...seen.values()].sort((a, b) =>
+    a.periodStart.localeCompare(b.periodStart),
   )
   series.minDate = series.data[0]?.periodStart ?? ''
   series.maxDate = series.data.reduce(
@@ -261,16 +244,16 @@ function parseCamion(
         input,
         {sheet: sheetName, ...atCell(3, 1)},
         'INVALID_DATE_HEADER',
-        'La colonne A3 doit contenir Date.',
+        'La colonne A3 doit contenir « Date ».',
       ),
     )
-    return result
   }
   const pointColumns = new Map<string, number[]>()
   for (let col = 2; col <= range.e.c + 1; col++) {
     const header = text(cellValue(sheet, 3, col)).replaceAll(/\s+/g, ' ')
-    if (!header) continue
-    const match = /^(\d+)\s+(.*)$/.exec(header)
+    if (!header && col > 12) continue
+    if (!header && !hasValues(sheet, col, 4, range.e.r + 1)) continue
+    const match = /^(\d{3}) (.+)$/.exec(header)
     if (
       !match ||
       !camionPoints[match[1]] ||
@@ -282,38 +265,79 @@ function parseCamion(
           input,
           {sheet: sheetName, ...atCell(3, col), rawValue: header},
           'INVALID_POINT_HEADER',
-          'Le code ou le nom du point ne correspond pas au modèle camion-citerne.',
+          match
+            ? 'Le code et le nom du point doivent correspondre à un des onze points du modèle camion-citerne.'
+            : 'Indiquez le code à trois chiffres, un espace puis le nom du point.',
         ),
       )
       continue
     }
     pointColumns.set(match[1], [...(pointColumns.get(match[1]) ?? []), col])
   }
-  for (const [point, columns] of pointColumns) {
-    if (columns.length > 1) {
-      for (const column of columns)
+  const columns = new Map<number, NativeSeries>()
+  for (const [point, indices] of pointColumns) {
+    if (indices.length > 1) {
+      for (const column of indices)
         result.errors.push(
           makeIssue(
             input,
             {sheet: sheetName, ...atCell(3, column)},
             'DUPLICATE_POINT_COLUMN',
-            'Plusieurs colonnes pour le même point : colonnes à instruire.',
+            `Le point ${point} — ${camionPoints[point]} figure dans plusieurs colonnes.`,
           ),
         )
+      // With conflicting point headers no safe association can be inferred.
       continue
     }
-    const column = columns[0]
-    const series = newSeries(
-      input,
-      sheetName,
+    const column = indices[0]
+    columns.set(
       column,
-      `reunion:DEP-974:point:${point}`,
-      'volume prélevé',
-      'm³',
-      '1 day',
-      'cumulative',
+      newSeries(
+        input,
+        sheetName,
+        column,
+        `reunion:DEP-974:point:${point}`,
+        'volume prélevé',
+        'm³',
+        '1 day',
+        'cumulative',
+      ),
     )
-    for (let row = 4; row <= range.e.r + 1; row++) {
+  }
+  const seen = new Map<string, number>()
+  for (let row = 4; row <= range.e.r + 1; row++) {
+    const date = cellValue(sheet, row, 1)
+    if (isBlank(date)) continue
+    const period = reunionCamionPeriod(
+      date,
+      workbook.Workbook?.WBProps?.date1904 === true,
+    )
+    const location = {sheet: sheetName, ...atCell(row, 1), rawValue: text(date)}
+    if (!period) {
+      result.errors.push(
+        makeIssue(
+          input,
+          location,
+          'INVALID_DATE',
+          'Date ou période de prélèvement invalide.',
+        ),
+      )
+      continue
+    }
+    const key = period.periodStart + '/' + period.periodEnd
+    const firstRow = seen.get(key)
+    if (firstRow) {
+      result.errors.push(
+        makeIssue(
+          input,
+          location,
+          'DUPLICATE_DATE',
+          `La date figure déjà à la ligne ${firstRow}. Additionnez les volumes d’un même jour sur une seule ligne.`,
+        ),
+      )
+    } else seen.set(key, row)
+    let count = 0
+    for (const [column, series] of columns) {
       const rawValue = cellValue(sheet, row, column)
       if (isBlank(rawValue)) continue
       const context = {
@@ -323,22 +347,11 @@ function parseCamion(
         rawValue: text(rawValue),
       }
       const value = reunionDecimal(rawValue)
-      const period = reunionCamionPeriod(
-        cellValue(sheet, row, 1),
-        workbook.Workbook?.WBProps?.date1904 === true,
-      )
-      if (!period) {
-        result.errors.push(
-          makeIssue(
-            input,
-            context,
-            'INVALID_DATE',
-            'Date absente ou invalide.',
-          ),
-        )
-        continue
-      }
-      if (value === undefined || Number(value) < 0) {
+      if (
+        value === undefined ||
+        !Number.isFinite(Number(value)) ||
+        Number(value) < 0
+      ) {
         result.errors.push(
           makeIssue(
             input,
@@ -347,8 +360,14 @@ function parseCamion(
             'Le volume doit être un nombre positif ou nul.',
           ),
         )
-        continue
+        if (
+          !input.historical ||
+          value === undefined ||
+          !Number.isFinite(Number(value))
+        )
+          continue
       }
+      count++
       if (period.frequency === 'irregular') series.frequency = 'irregular'
       series.data.push({
         date: period.date,
@@ -359,18 +378,45 @@ function parseCamion(
           row,
           cell: context.cell,
           rawValue: text(rawValue),
-          rawDate: text(cellValue(sheet, row, 1)),
+          rawDate: text(date),
         },
       })
     }
+    if (columns.size && !count)
+      result.errors.push(
+        makeIssue(
+          input,
+          location,
+          'MISSING_VOLUMES',
+          'Aucun volume valide pour cette date. Indiquez 0 si aucun prélèvement n’a eu lieu.',
+        ),
+      )
+  }
+  for (const series of columns.values()) {
     finishSeries(input, series, result.errors)
     if (series.data.length) result.series.push(series)
   }
-  if (!result.series.length && !result.errors.length)
+  if (!seen.size || !columns.size)
     result.errors.push(
-      makeIssue(input, {}, 'NO_DATA', 'Le fichier ne contient aucune valeur.'),
+      makeIssue(
+        input,
+        {sheet: sheetName},
+        'NO_DATA',
+        'Le fichier ne contient aucune donnée datée exploitable à partir de la ligne 4.',
+      ),
     )
   return result
+}
+
+function hasValues(
+  sheet: WorkSheet,
+  column: number,
+  first: number,
+  last: number,
+) {
+  for (let row = first; row <= last; row++)
+    if (!isBlank(cellValue(sheet, row, column))) return true
+  return false
 }
 
 const valueTypes: Record<string, string> = {
@@ -391,6 +437,118 @@ const subDaily = new Set([
   '6 hours',
 ])
 
+const dailySteps = new Set(['1 day', '1 month', '1 quarter', '1 year'])
+const regularTabs = new Set([
+  '15 minutes',
+  '1 hour',
+  '1 day',
+  '1 month',
+  '1 quarter',
+])
+const otherTabs = new Set(['1 second', '1 minute', '1 year'])
+const acceptedFrequencies = new Set([...regularTabs, ...otherTabs])
+
+function trackingKey(detail: string, depth: string) {
+  return JSON.stringify([
+    normalizeReunionText(detail),
+    normalizeReunionText(depth),
+  ])
+}
+
+function checkFlowAndVolume(
+  input: ReunionFileInput,
+  result: ReunionParseResult,
+) {
+  // Compare only complete covers of the same interval on the same measuring device.
+  // Never create a consumption period for a punctual flow value in the output.
+  const key = (item: NativeSeries) =>
+    trackingKey(
+      text(item.metadata.detailPointSuivi),
+      text(item.metadata.profondeur),
+    )
+  const volumes = result.series.filter((s) => s.parameter === 'volume prélevé')
+  for (const flow of result.series) {
+    if (
+      flow.parameter !== 'débit prélevé' ||
+      !acceptedFrequencies.has(flow.frequency)
+    )
+      continue
+    for (const volume of volumes) {
+      if (key(flow) !== key(volume) || flow.minDate !== volume.minDate) continue
+      let previousEnd = flow.minDate
+      let comparable = true
+      for (const value of flow.data) {
+        if (value.periodStart !== previousEnd) {
+          comparable = false
+          break
+        }
+        if (value.periodStart !== value.periodEnd) previousEnd = value.periodEnd
+        else {
+          const local = new Date(
+            Date.parse(value.periodStart) + 14400000,
+          ).toISOString()
+          previousEnd = reunionPeriod(
+            local.slice(0, 10),
+            local.slice(11, 23),
+            flow.frequency,
+            false,
+          ).periodEnd
+        }
+      }
+      if (
+        !comparable ||
+        previousEnd !== volume.maxDate ||
+        volume.data.some(
+          (v, i) => i > 0 && volume.data[i - 1].periodEnd !== v.periodStart,
+        )
+      )
+        continue
+      // Both parameters are nonnegative. Their sum/mean is zero iff all values are zero.
+      if (
+        flow.data.some((v) => v.value.startsWith('-')) ||
+        volume.data.some((v) => v.value.startsWith('-'))
+      )
+        continue
+      if (
+        flow.data.some((v) => v.value !== '0') !==
+        volume.data.some((v) => v.value !== '0')
+      ) {
+        result.errors.push(
+          makeIssue(
+            input,
+            {
+              sheet: text(volume.metadata.sheet),
+              seriesKey: volume.seriesKey,
+              ...atCell(2, Number(volume.metadata.column)),
+            },
+            'INCONSISTENT_FLOW_VOLUME',
+            'Le volume total et le débit moyen du même suivi sont incohérents sur cette période. Un seul des deux indique un prélèvement.',
+          ),
+        )
+      }
+    }
+  }
+}
+
+function collectMeasurements(sheet: WorkSheet, remarkColumn?: number) {
+  // Some templates have styles on a million empty rows. Only inspect actual cells.
+  const rows = new Set<number>(),
+    columns = new Set<number>()
+  for (const name in sheet) {
+    if (!/^[A-J]\d+$/.test(name)) continue
+    const row = Number(name.slice(1))
+    if (row < 13) continue
+    const col = name.charCodeAt(0) - 64
+    if (isBlank(cellValue(sheet, row, col))) continue
+    rows.add(row)
+    if (col >= 3 && col <= 9 && col !== remarkColumn) columns.add(col)
+  }
+  return {
+    rows: [...rows].sort((a, b) => a - b),
+    columns: [...columns].sort((a, b) => a - b),
+  }
+}
+
 function parseMulti(
   input: ReunionFileInput,
   workbook: WorkBook,
@@ -403,234 +561,340 @@ function parseMulti(
     ? cellValue(workbook.Sheets[metadataName], 3, 2)
     : undefined
   const point = sourcePoint(rawPoint)
-  if (!point)
+  if (!metadataName)
+    result.errors.push(
+      makeIssue(
+        input,
+        {},
+        'MISSING_METADATA',
+        'L’onglet « A LIRE » est manquant.',
+      ),
+    )
+  else if (!point) {
+    const empty =
+      isBlank(rawPoint) ||
+      reunionDecimal(rawPoint) === '0' ||
+      /^0+\s*[|-]/.test(text(rawPoint))
     result.errors.push(
       makeIssue(
         input,
         {
-          sheet: metadataName ?? 'A LIRE',
+          sheet: metadataName,
           ...atCell(3, 2),
           rawValue: text(rawPoint),
+          severity: empty ? 'error' : 'warning',
         },
         'UNRESOLVED_POINT',
-        'Code du point absent ou invalide : association nécessaire.',
+        empty
+          ? 'Renseignez le point de prélèvement en B3.'
+          : 'Le code du point est illisible. Le point sera à associer manuellement.',
       ),
     )
+  }
   const sheetNames = workbook.SheetNames.filter((name) =>
     /^data\s*\|\s*t\s*=/i.test(normalizeReunionText(name).replaceAll('_', ' ')),
   )
   if (!sheetNames.length)
     result.errors.push(
-      makeIssue(
-        input,
-        {},
-        'NO_DATA_SHEET',
-        'Aucun onglet Data | T=... trouvé.',
-      ),
+      makeIssue(input, {}, 'NO_DATA_SHEET', 'Aucun onglet Data | T=… trouvé.'),
     )
   const date1904 = workbook.Workbook?.WBProps?.date1904 === true
+  const seenFrequencies = new Map<string, string>()
+  const seenParameters = new Map<string, string>()
   for (const sheetName of sheetNames) {
     const sheet = workbook.Sheets[sheetName]
-    const range = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1')
-    if (
-      normalizeReunionText(text(cellValue(sheet, 12, 1))) !== 'date' ||
-      normalizeReunionText(text(cellValue(sheet, 12, 2))) !== 'heure'
-    ) {
-      result.errors.push(
-        makeIssue(
-          input,
-          {sheet: sheetName, row: 12},
-          'INVALID_DATA_HEADER',
-          'Les colonnes A12 et B12 doivent contenir Date et Heure.',
-        ),
-      )
-      continue
-    }
     let remarkColumn: number | undefined
-    for (let column = 3; column <= range.e.c + 1; column++)
-      if (
-        normalizeReunionText(text(cellValue(sheet, 12, column))) === 'remarque'
-      )
-        remarkColumn = column
-    if (!remarkColumn)
+    for (let col = 3; col <= 10; col++) {
+      if (normalizeReunionText(text(cellValue(sheet, 12, col))) === 'remarque')
+        remarkColumn = col
+    }
+    const {rows, columns} = collectMeasurements(sheet, remarkColumn)
+    if (!rows.length) continue
+    const tabTitle = normalizeReunionText(
+      sheetName.split('=').slice(1).join('=').replaceAll('_', ' '),
+    )
+    const declaredSheetFrequency = reunionFrequency(tabTitle)
+    let ignored = false
+    if (declaredSheetFrequency && otherTabs.has(declaredSheetFrequency)) {
       result.errors.push(
         makeIssue(
           input,
-          {sheet: sheetName, row: 12, severity: 'warning'},
-          'MISSING_REMARK_COLUMN',
-          'Colonne Remarque absente.',
+          {sheet: sheetName, severity: 'warning'},
+          'UNSUPPORTED_TAB',
+          'Utilisez l’onglet « Data | T=autre » et précisez la fréquence ligne 4. Cet onglet est ignoré lors des nouveaux dépôts.',
         ),
       )
-    for (let column = 3; column <= 9; column++) {
-      if (column === remarkColumn) continue
-      let hasValues = false
-      for (let row = 13; row <= range.e.r + 1; row++) {
-        if (!isBlank(cellValue(sheet, row, column))) {
-          hasValues = true
-          break
-        }
-      }
-      // The legacy template has prefilled metadata for unused columns.
-      if (!hasValues) continue
-      const originalParameter = text(cellValue(sheet, 2, column))
-      if (!originalParameter) {
+      ignored = true
+    }
+    if (
+      declaredSheetFrequency &&
+      regularTabs.has(declaredSheetFrequency) &&
+      columns.length
+    ) {
+      const first = seenFrequencies.get(declaredSheetFrequency)
+      if (first) {
+        result.errors.push(
+          makeIssue(
+            input,
+            {sheet: sheetName, severity: 'warning'},
+            'DUPLICATE_FREQUENCY',
+            `Seul le premier onglet renseigné pour ce pas de temps (« ${first} ») est repris lors des nouveaux dépôts.`,
+          ),
+        )
+        ignored = true
+      } else seenFrequencies.set(declaredSheetFrequency, sheetName)
+    }
+    if (!ignored || input.historical) {
+      for (const [col, header] of [
+        [1, 'date'],
+        [2, 'heure'],
+      ] as const)
+        if (normalizeReunionText(text(cellValue(sheet, 12, col))) !== header)
+          result.errors.push(
+            makeIssue(
+              input,
+              {sheet: sheetName, ...atCell(12, col)},
+              'INVALID_DATA_HEADER',
+              `L’en-tête attendu est « ${header} ».`,
+            ),
+          )
+      if (!remarkColumn || columns.some((col) => col > remarkColumn))
+        result.errors.push(
+          makeIssue(
+            input,
+            {
+              sheet: sheetName,
+              ...atCell(12, Math.max(3, ...columns.map((col) => col + 1))),
+            },
+            'MISSING_REMARK_COLUMN',
+            'La ligne 12 doit comporter « Remarque » après les colonnes de mesures.',
+          ),
+        )
+    }
+    const entries = rows.map((row) => {
+      const rawDate = cellValue(sheet, row, 1),
+        rawTime = cellValue(sheet, row, 2)
+      const day = reunionDate(rawDate, date1904),
+        time = reunionTime(rawTime)
+      if (!ignored || input.historical) {
         if (
-          Array.from({length: Math.max(0, range.e.r - 11)}, (_, offset) =>
-            cellValue(sheet, 13 + offset, column),
-          ).some((value) => !isBlank(value))
+          !day &&
+          (!isBlank(rawDate) ||
+            rows.length === 1 ||
+            columns.some((col) => !isBlank(cellValue(sheet, row, col))))
         )
           result.errors.push(
             makeIssue(
               input,
-              {sheet: sheetName, ...atCell(2, column)},
-              'MISSING_PARAMETER',
-              'Une colonne de valeurs ne précise pas son paramètre.',
+              {sheet: sheetName, ...atCell(row, 1), rawValue: text(rawDate)},
+              'INVALID_DATE',
+              'Date de mesure absente ou invalide.',
             ),
           )
-        continue
+        if (!time && !isBlank(rawTime))
+          result.errors.push(
+            makeIssue(
+              input,
+              {sheet: sheetName, ...atCell(row, 2), rawValue: text(rawTime)},
+              'INVALID_TIME',
+              'Heure de mesure invalide.',
+            ),
+          )
       }
-      const parameter = reunionParameter(originalParameter)
-      const unit = reunionUnit(text(cellValue(sheet, 5, column)))
-      const originalValueType = text(cellValue(sheet, 3, column))
-      const originalType = valueTypes[normalizeReunionText(originalValueType)]
-      const cumulative = ['volume prélevé', 'volume restitué'].includes(
-        parameter ?? '',
-      )
-      const rawFrequency = text(cellValue(sheet, 4, column))
-      // An instantaneous measurement has no inferred duration. Unknown
-      // frequencies remain invalid for volumes and aggregated measurements.
-      const frequency =
-        reunionFrequency(rawFrequency) ??
-        (normalizeReunionText(rawFrequency) === 'autre' &&
-        originalType === 'instantaneous' &&
-        !cumulative
-          ? 'irregular'
-          : undefined)
+      return {
+        row,
+        day,
+        time,
+        rawDate,
+        rawTime,
+        remark: remarkColumn ? text(cellValue(sheet, row, remarkColumn)) : '',
+      }
+    })
+    for (const column of columns) {
       const context = {
         sheet: sheetName,
         column,
         seriesKey: seriesKey(input, sheetName, column),
       }
-      if (
-        !normalizeReunionText(text(cellValue(sheet, 12, column))).startsWith(
-          'valeur_parametre',
+      const originalParameter = text(cellValue(sheet, 2, column))
+      const parameter = reunionParameter(originalParameter)
+      const detail = text(cellValue(sheet, 6, column))
+      const depthRaw = cellValue(sheet, 7, column)
+      const depth = reunionDecimal(depthRaw)
+      const tracking = trackingKey(detail, depth ?? text(depthRaw))
+      if (parameter) {
+        const key = parameter + tracking,
+          first = seenParameters.get(key)
+        if (first)
+          result.errors.push(
+            makeIssue(
+              input,
+              {...context, ...atCell(2, column)},
+              'DUPLICATE_PARAMETER',
+              `Le paramètre « ${parameter} » figure déjà en ${first} pour ce même suivi et cette même profondeur.`,
+            ),
+          )
+        else seenParameters.set(key, `${sheetName} (${atCell(2, column).cell})`)
+      }
+      if (ignored && !input.historical) continue
+      if (!originalParameter) {
+        result.errors.push(
+          makeIssue(
+            input,
+            {...context, ...atCell(2, column), severity: 'warning'},
+            'MISSING_PARAMETER',
+            'Le paramètre n’est pas renseigné. Les mesures de cette colonne sont ignorées.',
+          ),
         )
-      ) {
+        continue
+      }
+      const header = normalizeReunionText(text(cellValue(sheet, 12, column)))
+      if (!header.startsWith('valeur_parametre'))
         result.errors.push(
           makeIssue(
             input,
             {...context, ...atCell(12, column)},
             'INVALID_VALUE_HEADER',
-            'En-tête de valeur modifié.',
+            'En-tête de valeur modifié. Rétablissez le modèle d’origine.',
           ),
         )
-        continue
-      }
-      if (!parameter) {
+      if (!parameter)
         result.errors.push(
           makeIssue(
             input,
             {...context, ...atCell(2, column), rawValue: originalParameter},
             'UNKNOWN_PARAMETER',
-            'Paramètre non reconnu.',
+            `Paramètre inconnu. Valeurs autorisées — ${Object.keys(reunionParameters).join(', ')}.`,
           ),
         )
-        continue
-      }
-      if (!unit || !reunionParameters[parameter].units[unit]) {
+      const originalValueType = text(cellValue(sheet, 3, column))
+      const originalType = Object.hasOwn(
+        valueTypes,
+        normalizeReunionText(originalValueType),
+      )
+        ? valueTypes[normalizeReunionText(originalValueType)]
+        : undefined
+      if (!originalType)
         result.errors.push(
           makeIssue(
             input,
-            {
-              ...context,
-              ...atCell(5, column),
-              rawValue: text(cellValue(sheet, 5, column)),
-            },
-            'INVALID_UNIT',
-            'Unité absente ou incompatible avec le paramètre.',
+            {...context, ...atCell(3, column), rawValue: originalValueType},
+            'INVALID_VALUE_TYPE',
+            'Précisez le type de mesure parmi valeur brute, minimum, maximum, moyenne, médiane, différence d’index et autre.',
           ),
         )
-        continue
-      }
-      if (!frequency) {
+      const unitName = text(cellValue(sheet, 5, column)),
+        unit = reunionUnit(unitName)
+      const bounds =
+        parameter && unit ? reunionParameters[parameter].units[unit] : undefined
+      if (!unit || (parameter && !bounds))
+        result.errors.push(
+          makeIssue(
+            input,
+            {...context, ...atCell(5, column), rawValue: unitName},
+            'INVALID_UNIT',
+            parameter
+              ? `Unité attendue pour « ${parameter} » — ${Object.keys(reunionParameters[parameter].units).join(' ou ')}.`
+              : 'Unité absente ou non reconnue.',
+          ),
+        )
+      const cumulative =
+        parameter === 'volume prélevé' || parameter === 'volume restitué'
+      const rawFrequency = text(cellValue(sheet, 4, column))
+      const otherFrequency =
+        tabTitle === 'autre' &&
+        (!rawFrequency || normalizeReunionText(rawFrequency) === 'autre')
+      let frequency = reunionFrequency(rawFrequency)
+      if (!frequency || !acceptedFrequencies.has(frequency)) {
         result.errors.push(
           makeIssue(
             input,
             {
               ...context,
               ...atCell(4, column),
-              rawValue: text(cellValue(sheet, 4, column)),
+              rawValue: rawFrequency,
+              severity: otherFrequency ? 'warning' : 'error',
             },
             'INVALID_FREQUENCY',
-            'Fréquence absente ou non reconnue.',
+            otherFrequency
+              ? 'Fréquence non précisée. La colonne sera ignorée lors des nouveaux dépôts.'
+              : 'Précisez la fréquence parmi seconde, minute, quart d’heure, heure, jour, mois, trimestre et année.',
           ),
         )
-        continue
+        if (!input.historical) continue
+        if (!frequency && originalType === 'instantaneous' && !cumulative)
+          frequency = 'irregular'
       }
-      if (!originalType) {
-        result.errors.push(
-          makeIssue(
-            input,
-            {...context, ...atCell(3, column), rawValue: originalValueType},
-            'INVALID_VALUE_TYPE',
-            'Nature de la valeur absente ou non reconnue.',
-          ),
-        )
-        continue
-      }
-      const declaredSheetFrequency = reunionFrequency(
-        sheetName.split('=').slice(1).join('='),
+      if (
+        declaredSheetFrequency &&
+        frequency &&
+        declaredSheetFrequency !== frequency
       )
-      if (declaredSheetFrequency && declaredSheetFrequency !== frequency)
         result.errors.push(
           makeIssue(
             input,
-            {...context, ...atCell(4, column), severity: 'warning'},
+            {...context, ...atCell(4, column)},
             'FREQUENCY_MISMATCH',
-            'La fréquence renseignée diffère du titre de l’onglet ; la fréquence renseignée est conservée.',
+            `La fréquence de la ligne 4 doit être celle de l’onglet (« ${tabTitle} »).`,
           ),
         )
+      if (
+        !parameter ||
+        !unit ||
+        !bounds ||
+        !frequency ||
+        (!originalType && !input.historical)
+      )
+        continue
       if (cumulative && frequency === 'instant') {
         result.errors.push(
           makeIssue(
             input,
-            context,
+            {...context, ...atCell(4, column)},
             'INVALID_VOLUME_PERIOD',
             'Le volume nécessite une période.',
           ),
         )
         continue
       }
-      const valueType = cumulative ? 'cumulative' : originalType
       const series = newSeries(
         input,
         sheetName,
         column,
-        point ?? text(rawPoint),
+        point ?? '',
         parameter,
         unit,
         frequency,
-        valueType,
+        cumulative ? 'cumulative' : (originalType ?? 'raw'),
       )
       const startRaw = cellValue(sheet, 8, column),
         endRaw = cellValue(sheet, 9, column)
       const start = reunionDate(startRaw, date1904),
         end = reunionDate(endRaw, date1904)
-      const invalidDateRange =
-        (!isBlank(startRaw) && !start) ||
-        (!isBlank(endRaw) && !end) ||
-        (start && end && start > end)
-      if (invalidDateRange)
+      const reversed = Boolean(start && end && start > end)
+      for (const [row, date, raw] of [
+        [8, start, startRaw],
+        [9, end, endRaw],
+      ] as const) {
+        if (!isBlank(raw) && !date)
+          result.errors.push(
+            makeIssue(
+              input,
+              {...context, ...atCell(row, column), rawValue: text(raw)},
+              'INVALID_METADATA_DATES',
+              `La date de ${row === 8 ? 'début' : 'fin'} du paramètre « ${parameter} » est invalide.`,
+            ),
+          )
+      }
+      if (reversed)
         result.errors.push(
           makeIssue(
             input,
-            {...context, severity: 'warning'},
+            {...context, ...atCell(8, column)},
             'INVALID_METADATA_DATES',
-            'Dates de début ou de fin invalides ; les dates explicites des mesures sont conservées.',
+            `La date de début du paramètre « ${parameter} » est postérieure à la date de fin.`,
           ),
         )
-      const depthRaw = cellValue(sheet, 7, column),
-        depth = reunionDecimal(depthRaw)
       if (!isBlank(depthRaw) && depth === undefined)
         result.errors.push(
           makeIssue(
@@ -650,87 +914,104 @@ function parseMulti(
         originalParameter,
         originalValueType,
         originalPoint: text(rawPoint),
-        detailPointSuivi: text(cellValue(sheet, 6, column)),
+        detailPointSuivi: detail,
         profondeur: depth ?? text(depthRaw),
         commentaire: text(cellValue(sheet, 10, column)),
         dateDebut: text(startRaw),
         dateFin: text(endRaw),
       }
-      for (let row = 13; row <= range.e.r + 1; row++) {
+      const punctual =
+        !cumulative &&
+        (originalType === 'instantaneous' ||
+          parameter === 'relevé d’index de compteur' ||
+          frequency === 'instant' ||
+          !originalType)
+      let previousDay: string | undefined
+      const checkedDays = new Set<string>()
+      for (const {row, day, time, rawDate, rawTime, remark} of entries) {
         const rawValue = cellValue(sheet, row, column)
-        if (isBlank(rawValue)) continue
         const cellContext = {
           ...context,
           ...atCell(row, column),
           rawValue: text(rawValue),
         }
         const value = reunionDecimal(rawValue)
-        const bounds = reunionParameters[parameter].units[unit]
-        if (
-          value === undefined ||
-          (bounds.min !== undefined && Number(value) < bounds.min) ||
-          (bounds.max !== undefined && Number(value) > bounds.max)
-        ) {
+        if (value === undefined && !remark && entries.length >= 2)
+          result.errors.push(
+            makeIssue(
+              input,
+              {...cellContext, severity: 'warning'},
+              'MISSING_REMARK',
+              `Ajoutez une remarque pour expliquer l’absence de valeur pour « ${parameter} ».`,
+            ),
+          )
+        if (day && dailySteps.has(frequency) && !checkedDays.has(day)) {
+          checkedDays.add(day)
+          if (
+            previousDay &&
+            reunionPeriod(previousDay, '00:00:00.000', frequency, false)
+              .periodEnd !== reunionMidnight(day)
+          )
+            result.errors.push(
+              makeIssue(
+                input,
+                {...context, ...atCell(row, 1)},
+                'INVALID_STEP',
+                `L’écart entre les dates ne correspond pas à la fréquence « ${rawFrequency} » pour « ${parameter} ».`,
+              ),
+            )
+          previousDay = day
+        }
+        if (isBlank(rawValue)) continue
+        const hasNumber = value !== undefined && Number.isFinite(Number(value))
+        const inRange =
+          hasNumber &&
+          (bounds.min === undefined || Number(value) >= bounds.min) &&
+          (bounds.max === undefined || Number(value) <= bounds.max)
+        if (!inRange) {
+          const limits =
+            bounds.min !== undefined && bounds.max !== undefined
+              ? ` entre ${bounds.min} et ${bounds.max} ${unit}`
+              : ''
           result.errors.push(
             makeIssue(
               input,
               cellContext,
               'INVALID_VALUE',
-              'Valeur non numérique ou hors des bornes du paramètre.',
+              `Valeur incorrecte pour « ${parameter} ». Indiquez un nombre fini${limits}.`,
             ),
           )
-          continue
         }
-        const day = reunionDate(cellValue(sheet, row, 1), date1904)
-        if (!day) {
+        if (!day) continue
+        if (!reversed && ((start && day < start) || (end && day > end))) {
           result.errors.push(
             makeIssue(
               input,
-              cellContext,
-              'INVALID_DATE',
-              'Date absente ou invalide.',
-            ),
-          )
-          continue
-        }
-        if (
-          !invalidDateRange &&
-          ((start && day < start) || (end && day > end))
-        ) {
-          result.errors.push(
-            makeIssue(
-              input,
-              cellContext,
+              {...context, ...atCell(row, 1)},
               'DATE_OUTSIDE_METADATA',
-              'Date hors de la période déclarée.',
+              `La date doit respecter la période du paramètre « ${parameter} » (${start ?? 'début non précisé'} au ${end ?? 'terme non précisé'}).`,
             ),
           )
-          continue
+          if (!input.historical) continue
         }
-        const rawTime = cellValue(sheet, row, 2)
-        const time = reunionTime(rawTime)
         if (
-          ((subDaily.has(frequency) || frequency === 'irregular') && !time) ||
-          (!isBlank(rawTime) && !time)
+          !time &&
+          (subDaily.has(frequency) ||
+            frequency === 'irregular' ||
+            !isBlank(rawTime))
         ) {
-          result.errors.push(
-            makeIssue(
-              input,
-              cellContext,
-              'INVALID_TIME',
-              'Heure absente ou invalide.',
-            ),
-          )
+          if (isBlank(rawTime))
+            result.errors.push(
+              makeIssue(
+                input,
+                {...context, ...atCell(row, 2)},
+                'INVALID_TIME',
+                'Heure requise pour ce pas de temps.',
+              ),
+            )
           continue
         }
-        const remark = remarkColumn
-          ? text(cellValue(sheet, row, remarkColumn))
-          : ''
-        const punctual =
-          !cumulative &&
-          (originalType === 'instantaneous' ||
-            parameter === 'relevé d’index de compteur' ||
-            frequency === 'instant')
+        if (!hasNumber || (!inRange && !input.historical)) continue
         series.data.push({
           ...reunionPeriod(day, time ?? '00:00:00.000', frequency, punctual),
           value,
@@ -739,8 +1020,9 @@ function parseMulti(
             row,
             cell: cellContext.cell,
             rawValue: text(rawValue),
-            rawDate: text(cellValue(sheet, row, 1)),
+            rawDate: text(rawDate),
             rawTime: text(rawTime),
+            localDay: day,
           },
         })
       }
@@ -748,11 +1030,34 @@ function parseMulti(
       if (series.data.length) result.series.push(series)
     }
   }
+  checkFlowAndVolume(input, result)
   if (!result.series.length && !result.errors.length)
     result.errors.push(
       makeIssue(input, {}, 'NO_DATA', 'Le fichier ne contient aucune valeur.'),
     )
   return result
+}
+
+function reunionMidnight(day: string) {
+  return new Date(day + 'T00:00:00.000+04:00').toISOString()
+}
+
+/** Same public diagnostics for the signed HTTP check and DN migration. Never expose raw cell values. */
+export function getReunionDiagnostics(result: ReunionParseResult) {
+  return {
+    version: REUNION_PARSER_VERSION,
+    errors: result.errors.map(
+      ({code, severity, message, sheet, row, column, cell}) => ({
+        code,
+        severity,
+        message,
+        sheet,
+        row,
+        column,
+        cell,
+      }),
+    ),
+  }
 }
 
 /** Pure parser, usable by the historical import without starting workers or network clients. */
@@ -781,12 +1086,26 @@ export function parseReunionFile(input: ReunionFileInput): ReunionParseResult {
         ),
       ],
     }
+  if (!input.historical && input.buffer.length > REUNION_MAX_BYTES)
+    return {
+      series: [],
+      errors: [
+        makeIssue(
+          input,
+          {},
+          'FILE_TOO_LARGE',
+          'Le fichier dépasse la limite de 50 Mo.',
+        ),
+      ],
+    }
   let workbook: WorkBook
   try {
     workbook = XLSX.read(input.buffer, {
       type: 'buffer',
       cellDates: false,
-      cellFormula: true,
+      cellFormula: false,
+      cellText: false,
+      cellHTML: false,
     })
   } catch {
     return {
@@ -801,6 +1120,37 @@ export function parseReunionFile(input: ReunionFileInput): ReunionParseResult {
       ],
     }
   }
+  // SheetJS also accepts plain text. A renamed CSV must not pass workbook checks.
+  if (
+    !input.historical &&
+    workbook.bookType !== 'xlsx' &&
+    workbook.bookType !== 'ods' &&
+    input.buffer.subarray(0, 8).toString('hex') !== 'd0cf11e0a1b11ae1' &&
+    input.buffer[0] !== 9
+  )
+    return {
+      series: [],
+      errors: [
+        makeIssue(
+          input,
+          {},
+          'UNREADABLE_WORKBOOK',
+          'Fichier illisible ou incompatible. Utilisez un classeur XLS, XLSX ou ODS.',
+        ),
+      ],
+    }
+  if (!workbook.SheetNames.length)
+    return {
+      series: [],
+      errors: [
+        makeIssue(
+          input,
+          {},
+          'EMPTY_FILE',
+          'Le fichier ne contient aucune feuille.',
+        ),
+      ],
+    }
   return CAMION_TYPES.includes(input.typeCode)
     ? parseCamion(input, workbook)
     : parseMulti(input, workbook)

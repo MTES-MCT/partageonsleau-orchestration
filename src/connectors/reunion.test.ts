@@ -5,7 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 import type {BookType, WorkBook} from 'xlsx'
 import XLSX from './xlsx.js'
-import {parseReunionFile, reunionConnectorName} from './reunion.js'
+import {
+  parseReunionFile,
+  reunionConnectorName,
+  getReunionDiagnostics,
+} from './reunion.js'
 import {reunionParameters} from './reunion-parameters.js'
 import {
   reunionDate,
@@ -69,11 +73,13 @@ function parse(
   workbook: WorkBook,
   typeCode = 'aep-zre',
   bookType: BookType = 'xlsx',
+  historical = false,
 ) {
   return parseReunionFile({
     buffer: XLSX.write(workbook, {type: 'buffer', bookType}) as Buffer,
     filename: `fixture.${bookType}`,
     fileId: 'fixture-id',
+    historical,
     typeCode,
   })
 }
@@ -151,7 +157,7 @@ void test('les noms d’onglets ODS avec underscores gardent le point et les con
     ['INVALID_UNIT'],
   )
 })
-void test('autre conserve seulement les mesures instantanées horodatées', () => {
+void test('l’historique conserve les mesures instantanées horodatées à fréquence autre', () => {
   const result = parse(
     multi(
       [
@@ -178,6 +184,9 @@ void test('autre conserve seulement les mesures instantanées horodatées', () =
       ['01/02/2024', '02/02/2024'],
       ['00:06:29', ''],
     ),
+    'aep-zre',
+    'xlsx',
+    true,
   )
   assert.equal(result.series.length, 1)
   assert.equal(result.series[0].frequency, 'irregular')
@@ -188,7 +197,7 @@ void test('autre conserve seulement les mesures instantanées horodatées', () =
   )
   assert.equal(
     result.errors.filter((issue) => issue.code === 'INVALID_FREQUENCY').length,
-    2,
+    3,
   )
   assert.equal(
     result.errors.filter((issue) => issue.code === 'INVALID_TIME').length,
@@ -206,7 +215,7 @@ void test('des bornes inversées ne masquent pas les dates explicites mais les b
   assert.equal(invalid.series[0].data[0].value, '8')
   assert.deepEqual(
     invalid.errors.map((issue) => [issue.code, issue.severity]),
-    [['INVALID_METADATA_DATES', 'warning']],
+    [['INVALID_METADATA_DATES', 'error']],
   )
   sheet.C8 = {t: 's', v: '01/03/2024'}
   sheet.C9 = {t: 's', v: '31/03/2024'}
@@ -302,7 +311,7 @@ void test('le camion garde les cellules valides et signale précisément les err
   )
   assert.equal(
     result.errors.filter((error) => error.code === 'INVALID_DATE').length,
-    2,
+    1,
   )
   assert.equal(result.errors[0].filename, 'fixture.xlsx')
   assert.equal(result.errors[0].fileId, 'fixture-id')
@@ -351,7 +360,7 @@ void test('les périodes camion invalides, inversées ou absentes ne remplacent 
   )
   assert.deepEqual(
     result.errors.map((error) => error.code),
-    invalidDates.map(() => 'INVALID_DATE'),
+    invalidDates.filter(Boolean).map(() => 'INVALID_DATE'),
   )
   const [series] = result.series
   assert.equal(series.frequency, '1 day')
@@ -433,10 +442,10 @@ void test('les valeurs hors bornes et les heures manquantes ne bloquent pas les 
   )
   assert.deepEqual(
     result.errors.map((error) => error.code),
-    ['INVALID_VALUE', 'INVALID_TIME', 'INVALID_DATE'],
+    ['INVALID_DATE', 'INVALID_VALUE', 'INVALID_TIME'],
   )
 })
-void test('les doublons identiques sont tracés et les contradictions sont toutes écartées', () => {
+void test('le camion signale chaque date répétée et ne comptabilise que la première valeur', () => {
   const result = parse(
     camion([
       ['01/01/2026', 1],
@@ -449,7 +458,7 @@ void test('les doublons identiques sont tracés et les contradictions sont toute
   )
   assert.deepEqual(
     result.series[0].data.map((value) => value.value),
-    ['1', '4'],
+    ['1', '2', '4'],
   )
   assert.equal(
     result.errors.filter((error) => error.code === 'DUPLICATE_IDENTICAL')
@@ -458,13 +467,19 @@ void test('les doublons identiques sont tracés et les contradictions sont toute
   )
   assert.equal(
     result.errors.filter((error) => error.code === 'DUPLICATE_CONFLICT').length,
-    2,
+    1,
   )
   assert.deepEqual(
     result.errors
       .filter((error) => error.code === 'DUPLICATE_CONFLICT')
       .map((error) => error.rawValue),
-    ['2', '3'],
+    ['3'],
+  )
+  assert.deepEqual(
+    result.errors
+      .filter((e) => e.code === 'DUPLICATE_DATE' && e.severity === 'error')
+      .map((e) => e.cell),
+    ['A5', 'A7'],
   )
 })
 void test('les colonnes de points répétées ne sont pas additionnées arbitrairement', () => {
@@ -626,4 +641,327 @@ void test('les utilitaires normalisent sans perte les décimales et acceptent le
   assert.equal(reunionTime('24:00'), undefined)
   assert.equal(reunionFrequency('1 année'), '1 year')
   assert.equal(reunionFrequency('15 min'), '15 minutes')
+})
+
+void test('B3 vide ou nul bloque, un code illisible laisse le point à associer', () => {
+  const workbook = multi([
+    {parameter: 'volume prélevé', unit: 'm³', values: [1]},
+  ])
+  const meta = workbook.Sheets['A LIRE']
+  for (const raw of ['', '0', '0 - inconnu', '000 | test']) {
+    meta.B3 = {t: 's', v: raw}
+    assert.deepEqual(
+      parse(workbook).errors.map((e) => [e.code, e.severity, e.cell]),
+      [['UNRESOLVED_POINT', 'error', 'B3']],
+    )
+  }
+  meta.B3 = {t: 's', v: 'intitulé inconnu'}
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.severity]),
+    [['UNRESOLVED_POINT', 'warning']],
+  )
+  assert.equal(result.series[0].pointPrelevement, '')
+  assert.equal(result.series[0].metadata.originalPoint, 'intitulé inconnu')
+  workbook.SheetNames.shift()
+  assert.equal(parse(workbook).errors[0].code, 'MISSING_METADATA')
+})
+
+void test('le détail du suivi et la profondeur distinguent les paramètres y compris entre onglets', () => {
+  const column = {
+    parameter: 'niveau piézométrique',
+    unit: 'm NGR',
+    values: [-2],
+  }
+  const workbook = multi([
+    column,
+    {...column, parameter: 'niveau d’eau', frequency: 'jour'},
+  ])
+  const sheet = workbook.Sheets['Data | T=autre']
+  sheet.C7 = {t: 's', v: '10,0'}
+  sheet.D7 = {t: 'n', v: 10}
+  assert.deepEqual(
+    parse(workbook).errors.map((e) => [e.code, e.severity, e.cell]),
+    [['DUPLICATE_PARAMETER', 'error', 'D2']],
+  )
+  sheet.D7 = {t: 'n', v: 20}
+  assert.deepEqual(parse(workbook).errors, [])
+  sheet.D7 = {t: 'n', v: 10}
+  sheet.D6 = {t: 's', v: 'Aval'}
+  assert.deepEqual(parse(workbook).errors, [])
+  const second = multi([{...column, frequency: 'jour'}]).Sheets[
+    'Data | T=autre'
+  ]
+  second.C6 = {t: 's', v: ' AVAL '}
+  second.C7 = {t: 's', v: '10'}
+  XLSX.utils.book_append_sheet(workbook, second, 'Data | T= 1 jour')
+  assert.deepEqual(
+    parse(workbook).errors.map((e) => [e.code, e.sheet]),
+    [['DUPLICATE_PARAMETER', 'Data | T= 1 jour']],
+  )
+})
+
+void test('compare le volume total et le débit moyen du même suivi sur une couverture identique', () => {
+  for (const [volume, flow, expected] of [
+    [0, 0, false],
+    [0, 2, true],
+    [1, 0, true],
+    [1, 2, false],
+  ] as const) {
+    const workbook = multi([
+      {parameter: 'volume prélevé', unit: 'm3', values: [volume]},
+      {parameter: 'débit prélevé', unit: 'L/s', values: [flow]},
+    ])
+    assert.deepEqual(
+      parse(workbook).errors.map((e) => e.code),
+      expected ? ['INCONSISTENT_FLOW_VOLUME'] : [],
+    )
+    const sheet = workbook.Sheets['Data | T=autre']
+    sheet.D6 = {t: 's', v: 'aval'}
+    assert.deepEqual(parse(workbook).errors, [])
+    delete sheet.D6
+    sheet.D4 = {t: 's', v: 'jour'}
+    assert.deepEqual(parse(workbook).errors, [])
+  }
+})
+
+void test('un volume journalier est comparable à 24 débits horaires complets uniquement', () => {
+  const workbook = multi([
+    {parameter: 'volume prélevé', unit: 'm³', frequency: 'jour', values: [0]},
+  ])
+  const series = multi(
+    [
+      {
+        parameter: 'débit prélevé',
+        unit: 'L/s',
+        values: Array<number>(24).fill(3),
+        frequency: 'heure',
+      },
+    ],
+    Array<string>(24).fill('01/02/2024'),
+    Array.from({length: 24}, (_, i) => i + ':00'),
+  ).Sheets['Data | T=autre']
+  XLSX.utils.book_append_sheet(workbook, series, 'Data | T=1 heure')
+  assert.deepEqual(
+    parse(workbook).errors.map((e) => e.code),
+    ['INCONSISTENT_FLOW_VOLUME'],
+  )
+  delete series.C20
+  assert.deepEqual(parse(workbook).errors, [])
+})
+
+void test('les doublons de minute gardent la première ligne et listent toutes les suivantes', () => {
+  const workbook = multi(
+    [
+      {
+        parameter: 'débit prélevé',
+        unit: 'L/s',
+        frequency: '15 minutes',
+        values: [1, 2, 1, 7],
+      },
+    ],
+    Array<string>(4).fill('01/01/2026'),
+    ['00:00:10', '00:00:20', '00:00:59', '02:37:01'],
+  )
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.series[0].data.map((v) => v.value),
+    ['1', '7'],
+  )
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.severity, e.cell]),
+    [
+      ['DUPLICATE_CONFLICT', 'warning', 'C14'],
+      ['DUPLICATE_IDENTICAL', 'warning', 'C15'],
+    ],
+  )
+  assert.equal(
+    parse(workbook, 'aep-zre', 'xlsx', true).series[0].data.length,
+    4,
+  )
+})
+
+void test('les anomalies de date et de valeur restent localisées sans masquer les mesures historiques', () => {
+  const workbook = multi(
+    [
+      {
+        parameter: 'débit prélevé',
+        unit: 'm³/h',
+        frequency: 'jour',
+        values: ['-5', '60000', '60001', 'Infinity'],
+      },
+    ],
+    ['01/01/2026', '02/01/2026', '04/01/2026', '05/01/2026'],
+  )
+  const sheet = workbook.Sheets['Data | T=autre']
+  sheet.C8 = {t: 's', v: '02/01/2026'}
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.series[0].data.map((v) => v.value),
+    ['60000'],
+  )
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.cell]),
+    [
+      ['INVALID_VALUE', 'C13'],
+      ['DATE_OUTSIDE_METADATA', 'A13'],
+      ['INVALID_STEP', 'A15'],
+      ['INVALID_VALUE', 'C15'],
+      ['INVALID_VALUE', 'C16'],
+    ],
+  )
+  const historic = parse(workbook, 'aep-zre', 'xlsx', true)
+  assert.deepEqual(
+    historic.series[0].data.map((v) => v.value),
+    ['-5', '60000', '60001'],
+  )
+  assert.equal(historic.series[0].seriesKey, result.series[0].seriesKey)
+  assert.deepEqual(
+    getReunionDiagnostics(historic),
+    getReunionDiagnostics(result),
+  )
+})
+
+void test('l’en-tête et chaque métadonnée manquante sont signalés séparément', () => {
+  const workbook = multi([
+    {
+      parameter: 'paramètre inconnu',
+      unit: '',
+      nature: '',
+      frequency: 'semaine',
+      values: [1],
+    },
+  ])
+  const sheet = workbook.Sheets['Data | T=autre']
+  delete sheet.D12
+  delete sheet.D13
+  sheet.A12 = {t: 's', v: 'jour'}
+  sheet.B12 = {t: 's', v: 'minute'}
+  const result = parse(workbook)
+  assert.equal(
+    result.errors.every((e) => e.severity === 'error'),
+    true,
+  )
+  assert.deepEqual(result.errors.map((e) => e.cell).sort(), [
+    'A12',
+    'B12',
+    'C2',
+    'C3',
+    'C4',
+    'C5',
+    'D12',
+  ])
+  assert.match(
+    result.errors.find((e) => e.code === 'UNKNOWN_PARAMETER')!.message,
+    /nitrates/,
+  )
+})
+
+void test('seules les valeurs absentes sans remarque déclenchent un avertissement à partir de deux lignes', () => {
+  const workbook = multi(
+    [
+      {
+        parameter: 'température',
+        unit: '°C',
+        frequency: 'jour',
+        values: [1, undefined, undefined],
+      },
+    ],
+    ['01/02/2024', '02/02/2024', '03/02/2024'],
+  )
+  delete workbook.Sheets['Data | T=autre'].D14
+  assert.deepEqual(
+    parse(workbook).errors.map((e) => [e.code, e.cell, e.severity]),
+    [['MISSING_REMARK', 'C14', 'warning']],
+  )
+  delete workbook.Sheets['Data | T=autre'].C2
+  assert.deepEqual(
+    parse(workbook).errors.map((e) => [e.code, e.severity]),
+    [['MISSING_PARAMETER', 'warning']],
+  )
+})
+
+void test('les onglets ignorés et la fréquence autre génèrent des avertissements', () => {
+  const workbook = multi([
+    {parameter: 'température', unit: '°C', frequency: 'autre', values: [3]},
+  ])
+  const add = (name: string, parameter: string, frequency: string) => {
+    const sheet = multi([{parameter, unit: 'm³', frequency, values: [1]}])
+      .Sheets['Data | T=autre']
+    XLSX.utils.book_append_sheet(workbook, sheet, name)
+  }
+  add('Data | T=1 minute', 'relevé d’index de compteur', '1 minute')
+  add('Data | T=jour', 'volume prélevé', 'jour')
+  add('Data | T= 1 jour', 'volume restitué', 'jour')
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.series.map((s) => s.parameter),
+    ['volume prélevé'],
+  )
+  assert.deepEqual(
+    result.errors.map((e) => e.code),
+    ['INVALID_FREQUENCY', 'UNSUPPORTED_TAB', 'DUPLICATE_FREQUENCY'],
+  )
+  assert.equal(
+    result.errors.every((e) => e.severity === 'warning'),
+    true,
+  )
+  assert.equal(parse(workbook, 'aep-zre', 'xlsx', true).series.length, 4)
+})
+
+void test('aucun plafond de 50 diagnostics, chaque erreur comporte la cellule concernée', () => {
+  const workbook = multi(
+    [
+      {
+        parameter: 'volume prélevé',
+        unit: 'm³',
+        frequency: 'heure',
+        values: Array<number>(60).fill(-1),
+      },
+    ],
+    Array<string>(60).fill('01/01/2026'),
+    Array.from({length: 60}, (_, i) => '00:' + i),
+  )
+  const result = getReunionDiagnostics(parse(workbook))
+  assert.equal(result.errors.length, 60)
+  assert.equal(result.errors.at(-1)?.cell, 'C72')
+})
+
+void test('camion-citerne contrôle les dates entre points, les zéros et les mesures historiques', () => {
+  const workbook = camion([
+    ['01/01/2026', 1],
+    ['01/01/2026', undefined, 2],
+    ['02/01/2026'],
+    ['03/01/2026', 0],
+    ['04/01/2026', '-5'],
+  ])
+  const result = parse(workbook, 'reunion_camion_citerne')
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.cell]),
+    [
+      ['DUPLICATE_DATE', 'A5'],
+      ['MISSING_VOLUMES', 'A6'],
+      ['INVALID_VALUE', 'B8'],
+      ['MISSING_VOLUMES', 'A8'],
+    ],
+  )
+  const historical = parse(workbook, 'reunion_camion_citerne', 'xlsx', true)
+  assert.deepEqual(
+    historical.series[0].data.map((v) => v.value),
+    ['1', '0', '-5'],
+  )
+  assert.deepEqual(
+    historical.series[1].data.map((v) => v.value),
+    ['2'],
+  )
+  assert.equal(parse(camion([]), 'camion-citerne').errors[0].code, 'NO_DATA')
+})
+
+void test('refuse un texte renommé en classeur', () => {
+  const result = parseReunionFile({
+    buffer: Buffer.from('Date,Volume'),
+    filename: 'fichier.xlsx',
+    typeCode: 'aep-zre',
+  })
+  assert.equal(result.errors[0].code, 'UNREADABLE_WORKBOOK')
 })

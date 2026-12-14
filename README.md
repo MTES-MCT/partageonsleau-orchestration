@@ -106,6 +106,7 @@ CI et le déploiement, voir le
 |---------|--------|-------------|
 | `GET` | `/health` | Santé du service (`{ ok: true }`) |
 | `POST` | `/hooks/declarations` | Webhook PLE : corps `{ "event": "declaration.uploaded", "declarationId": "..." }`, en-tête `X-PLE-Signature` (HMAC-SHA256 hex du corps brut, secret `PLE_WEBHOOK_SECRET`) |
+| `POST` | `/hooks/declarations/validate?type=<format>` | Contrôle d’un fichier Réunion avant dépôt. Le corps est le fichier brut en `application/octet-stream`. La signature HMAC-SHA256 hexadécimale couvre le format, un saut de ligne et les octets du fichier. |
 
 Le webhook limite à 120 les requêtes échouées ou en cours par minute, par adresse source et par instance. Les livraisons réussies libèrent leur place. Une réponse HTTP 429 indique le délai de reprise dans `Retry-After`.
 
@@ -369,7 +370,31 @@ Paramètres typiques :
 
 La réponse `stations[].datapoints[]` est mappée vers le format commun.
 
-## Fichiers historiques de La Réunion
+## Fichiers de La Réunion
+
+### Contrôle avant dépôt
+
+L’API appelle le contrôle signé avec le format `reunion_multi_param` ou
+`reunion_camion_citerne` et le même secret que pour les dépôts. Elle vérifie
+l’extension et l’antivirus. L’orchestrateur accepte au maximum 50 000 000 octets
+par fichier, vérifie le classeur dans un thread isolé et renvoie le rapport
+`{version, errors}`. Chaque diagnostic comporte un code, une gravité
+(`error` ou `warning`), un message et les références disponibles de la feuille
+et de la cellule. Le rapport contient toutes les anomalies, sans données brutes.
+Aucune tâche de traitement n’est créée par ce contrôle.
+
+Une erreur dans le rapport bloque le dépôt. Un avertissement accompagne la
+déclaration. En cas d’indisponibilité, le client doit refaire le contrôle avant
+d’autoriser le dépôt. Le service traite deux contrôles simultanés par instance
+avec une limite de 150 secondes chacun. Un dépassement renvoie HTTP 503.
+
+Deux séries d’un même paramètre doivent différer par le détail du suivi ou
+la profondeur. Le contrôle de cohérence entre débit et volume prélevés
+concerne les mêmes suivis sur des périodes complètes identiques. Une date
+répétée dans un classeur camion-citerne bloque le dépôt, y compris si les
+points concernés sont différents.
+
+### Recette locale
 
 Pour la recette locale, préparer les configurations et le compte de service
 avec `scripts/reunion/prepare-local.js` dans le dépôt API, puis lancer depuis
@@ -386,7 +411,7 @@ Le serveur écoute sur le port 5501 et appelle l'API locale sur le port 5500.
 Seuls les dépôts de déclaration sont traités ; les collectes planifiées sont
 désactivées. Le parcours existant de PE est conservé. L'API ouvre les deux formats
 aux 244 préleveurs avec `enable-local-formats.js`, indépendamment de la sélection
-des dossiers historiques acceptés. Cette recette ne signifie pas que l'ancienne
+des dossiers historiques. Cette recette ne signifie pas que l'ancienne
 instance est décommissionnée ni que les environnements distants sont déployés.
 
 Les connecteurs `reunion_camion_citerne` et `reunion_multi_param` lisent XLS,
@@ -403,9 +428,13 @@ volume conserve sa période, sans étalement en jours ni calcul d'index dérivé
 Le format camion accepte aussi les périodes explicites `01/12/2025 au 19/12/2025` :
 un seul cumul, de minuit local le premier jour à minuit après le dernier jour,
 avec une fréquence `irregular`. Les zéros et le texte original sont conservés ;
-une date absente ou une période inversée reste une anomalie.
-Les erreurs localisées sont renvoyées avec les séries valides ; les doublons
-contradictoires sont écartés et signalés, jamais additionnés arbitrairement.
+une période inversée est signalée. Les lignes sans date du modèle camion
+sont ignorées.
+Le parseur conserve la première mesure en cas de doublon et signale
+chaque cellule écartée. Le modèle multiparamètre contrôle le jour local
+pour les fréquences journalières ou supérieures, la minute pour les fréquences
+horaires, au quart d’heure et à la minute, et l’instant exact pour les mesures
+à la seconde.
 L'API associe les points par `reunion:DEP-974:point:<code>` et applique
 les règles habituelles de publication. L'identifiant de série est stable pour
 une pièce, un onglet et une colonne.
@@ -430,5 +459,8 @@ node --import tsx scripts/parse-reunion.ts \
 
 Le JSON de sortie est privé (mode `0600`) et ne doit pas être versionné.
 Après compilation, l'import historique peut appeler directement
-`parseReunionFile({buffer, filename, fileId, typeCode})` depuis
+`parseReunionFile({buffer, filename, fileId, typeCode, historical: true})` depuis
 `dist/src/connectors/reunion.js`. Le résultat contient `{series, errors}`.
+`getReunionDiagnostics(result)` fournit le même type de rapport que le contrôle
+avant dépôt. La reprise DN garde les mesures lisibles hors limites avec leur
+signe, unité et instant d’origine. Ce mode est réservé à la reprise hors ligne.
