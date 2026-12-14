@@ -88,6 +88,15 @@ function text(value: unknown): string {
 function isBlank(value: unknown): boolean {
   return text(value) === ''
 }
+// The template also uses the mathematical minus (U+2212). Preserve the
+// original cell in the evidence and leave archived DN diagnostics untouched.
+function measurementDecimal(input: ReunionFileInput, raw: unknown) {
+  return reunionDecimal(
+    !input.historical && typeof raw === 'string'
+      ? raw.replace(/^\s*−/, '-')
+      : raw,
+  )
+}
 function sourcePoint(value: unknown): string | undefined {
   const match = /^(\d+)(?:\s*(?:[|-]|\s)\s*.*)?$/.exec(text(value))
   return match && !/^0+$/.test(match[1])
@@ -249,10 +258,26 @@ function parseCamion(
     )
   }
   const pointColumns = new Map<string, number[]>()
+  // The standard sheet ends at L. Extra formatted columns can extend to
+  // XFD, so inspect only populated cells there, never the full rectangle.
+  const extraColumns = new Set<number>()
+  if (!input.historical && range.e.c >= 12) {
+    for (const address in sheet) {
+      if (!/^[A-Z]+\d+$/.test(address)) continue
+      const {r, c} = XLSX.utils.decode_cell(address)
+      if (c >= 12 && r >= 3 && !isBlank(cellValue(sheet, r + 1, c + 1)))
+        extraColumns.add(c + 1)
+    }
+  }
   for (let col = 2; col <= range.e.c + 1; col++) {
     const header = text(cellValue(sheet, 3, col)).replaceAll(/\s+/g, ' ')
-    if (!header && col > 12) continue
-    if (!header && !hasValues(sheet, col, 4, range.e.r + 1)) continue
+    if (
+      !header &&
+      (col > 12
+        ? !extraColumns.has(col)
+        : !hasValues(sheet, col, 4, range.e.r + 1))
+    )
+      continue
     const match = /^(\d{3}) (.+)$/.exec(header)
     if (
       !match ||
@@ -346,7 +371,7 @@ function parseCamion(
         ...atCell(row, column),
         rawValue: text(rawValue),
       }
-      const value = reunionDecimal(rawValue)
+      const value = measurementDecimal(input, rawValue)
       if (
         value === undefined ||
         !Number.isFinite(Number(value)) ||
@@ -604,16 +629,38 @@ function parseMulti(
   for (const sheetName of sheetNames) {
     const sheet = workbook.Sheets[sheetName]
     let remarkColumn: number | undefined
+    let lastParameterColumn = 2
+    const namedColumns: number[] = []
     for (let col = 3; col <= 10; col++) {
-      if (normalizeReunionText(text(cellValue(sheet, 12, col))) === 'remarque')
-        remarkColumn = col
+      const header = normalizeReunionText(text(cellValue(sheet, 12, col)))
+      if (header === 'remarque') remarkColumn = col
+      if (!input.historical && col <= 9) {
+        const name = text(cellValue(sheet, 2, col))
+        if (name) namedColumns.push(col)
+        if (name || header.startsWith('valeur_parametre'))
+          lastParameterColumn = col
+      }
     }
+    // A missing "Remarque" heading does not turn the comments below it
+    // into an extra measurement column. Locate it from the model headings.
+    const missingRemark = !remarkColumn || remarkColumn <= lastParameterColumn
+    if (missingRemark && lastParameterColumn > 2)
+      remarkColumn = lastParameterColumn + 1
     const {rows, columns} = collectMeasurements(sheet, remarkColumn)
     if (!rows.length) continue
     const tabTitle = normalizeReunionText(
       sheetName.split('=').slice(1).join('=').replaceAll('_', ' '),
     )
     const declaredSheetFrequency = reunionFrequency(tabTitle)
+    if (!input.historical && !declaredSheetFrequency && tabTitle !== 'autre')
+      result.errors.push(
+        makeIssue(
+          input,
+          {sheet: sheetName},
+          'INVALID_SHEET_FREQUENCY',
+          'Fréquence de l’onglet inconnue. Utilisez un onglet du modèle ou « Data | T=autre » et précisez la fréquence ligne 4.',
+        ),
+      )
     let ignored = false
     if (declaredSheetFrequency && otherTabs.has(declaredSheetFrequency)) {
       result.errors.push(
@@ -644,63 +691,70 @@ function parseMulti(
         ignored = true
       } else seenFrequencies.set(declaredSheetFrequency, sheetName)
     }
-    if (!ignored || input.historical) {
-      for (const [col, header] of [
-        [1, 'date'],
-        [2, 'heure'],
-      ] as const)
-        if (normalizeReunionText(text(cellValue(sheet, 12, col))) !== header)
-          result.errors.push(
-            makeIssue(
-              input,
-              {sheet: sheetName, ...atCell(12, col)},
-              'INVALID_DATA_HEADER',
-              `L’en-tête attendu est « ${header} ».`,
-            ),
-          )
-      if (!remarkColumn || columns.some((col) => col > remarkColumn))
+    if (ignored && !input.historical) continue
+    for (const [col, header] of [
+      [1, 'date'],
+      [2, 'heure'],
+    ] as const)
+      if (normalizeReunionText(text(cellValue(sheet, 12, col))) !== header)
         result.errors.push(
           makeIssue(
             input,
-            {
-              sheet: sheetName,
-              ...atCell(12, Math.max(3, ...columns.map((col) => col + 1))),
-            },
-            'MISSING_REMARK_COLUMN',
-            'La ligne 12 doit comporter « Remarque » après les colonnes de mesures.',
+            {sheet: sheetName, ...atCell(12, col)},
+            'INVALID_DATA_HEADER',
+            `L’en-tête attendu est « ${header} ».`,
           ),
         )
-    }
+    if (
+      missingRemark ||
+      !remarkColumn ||
+      columns.some((col) => col > remarkColumn)
+    )
+      result.errors.push(
+        makeIssue(
+          input,
+          {
+            sheet: sheetName,
+            ...atCell(
+              12,
+              Math.max(
+                lastParameterColumn + 1,
+                ...columns.map((col) => col + 1),
+              ),
+            ),
+          },
+          'MISSING_REMARK_COLUMN',
+          'La ligne 12 doit comporter « Remarque » après les colonnes de mesures.',
+        ),
+      )
     const entries = rows.map((row) => {
       const rawDate = cellValue(sheet, row, 1),
         rawTime = cellValue(sheet, row, 2)
       const day = reunionDate(rawDate, date1904),
         time = reunionTime(rawTime)
-      if (!ignored || input.historical) {
-        if (
-          !day &&
-          (!isBlank(rawDate) ||
-            rows.length === 1 ||
-            columns.some((col) => !isBlank(cellValue(sheet, row, col))))
+      if (
+        !day &&
+        (!isBlank(rawDate) ||
+          rows.length === 1 ||
+          columns.some((col) => !isBlank(cellValue(sheet, row, col))))
+      )
+        result.errors.push(
+          makeIssue(
+            input,
+            {sheet: sheetName, ...atCell(row, 1), rawValue: text(rawDate)},
+            'INVALID_DATE',
+            'Date de mesure absente ou invalide.',
+          ),
         )
-          result.errors.push(
-            makeIssue(
-              input,
-              {sheet: sheetName, ...atCell(row, 1), rawValue: text(rawDate)},
-              'INVALID_DATE',
-              'Date de mesure absente ou invalide.',
-            ),
-          )
-        if (!time && !isBlank(rawTime))
-          result.errors.push(
-            makeIssue(
-              input,
-              {sheet: sheetName, ...atCell(row, 2), rawValue: text(rawTime)},
-              'INVALID_TIME',
-              'Heure de mesure invalide.',
-            ),
-          )
-      }
+      if (!time && !isBlank(rawTime))
+        result.errors.push(
+          makeIssue(
+            input,
+            {sheet: sheetName, ...atCell(row, 2), rawValue: text(rawTime)},
+            'INVALID_TIME',
+            'Heure de mesure invalide.',
+          ),
+        )
       return {
         row,
         day,
@@ -710,6 +764,23 @@ function parseMulti(
         remark: remarkColumn ? text(cellValue(sheet, row, remarkColumn)) : '',
       }
     })
+    // A declared parameter can have no values at all. It still needs an
+    // explanation, but it does not reserve a series or a time interval.
+    if (entries.length >= 2) {
+      for (const column of namedColumns) {
+        if (columns.includes(column)) continue
+        for (const {row, remark} of entries)
+          if (!remark)
+            result.errors.push(
+              makeIssue(
+                input,
+                {sheet: sheetName, ...atCell(row, column), severity: 'warning'},
+                'MISSING_REMARK',
+                'Ajoutez une remarque pour expliquer l’absence de valeur dans cette colonne.',
+              ),
+            )
+      }
+    }
     for (const column of columns) {
       const context = {
         sheet: sheetName,
@@ -720,9 +791,13 @@ function parseMulti(
       const parameter = reunionParameter(originalParameter)
       const detail = text(cellValue(sheet, 6, column))
       const depthRaw = cellValue(sheet, 7, column)
-      const depth = reunionDecimal(depthRaw)
+      const depth = measurementDecimal(input, depthRaw)
       const tracking = trackingKey(detail, depth ?? text(depthRaw))
-      if (parameter) {
+      const rawFrequency = text(cellValue(sheet, 4, column))
+      const otherFrequency =
+        tabTitle === 'autre' &&
+        (!rawFrequency || normalizeReunionText(rawFrequency) === 'autre')
+      if (parameter && (!otherFrequency || input.historical)) {
         const key = parameter + tracking,
           first = seenParameters.get(key)
         if (first)
@@ -736,7 +811,6 @@ function parseMulti(
           )
         else seenParameters.set(key, `${sheetName} (${atCell(2, column).cell})`)
       }
-      if (ignored && !input.historical) continue
       if (!originalParameter) {
         result.errors.push(
           makeIssue(
@@ -800,10 +874,6 @@ function parseMulti(
         )
       const cumulative =
         parameter === 'volume prélevé' || parameter === 'volume restitué'
-      const rawFrequency = text(cellValue(sheet, 4, column))
-      const otherFrequency =
-        tabTitle === 'autre' &&
-        (!rawFrequency || normalizeReunionText(rawFrequency) === 'autre')
       let frequency = reunionFrequency(rawFrequency)
       if (!frequency || !acceptedFrequencies.has(frequency)) {
         result.errors.push(
@@ -935,7 +1005,7 @@ function parseMulti(
           ...atCell(row, column),
           rawValue: text(rawValue),
         }
-        const value = reunionDecimal(rawValue)
+        const value = measurementDecimal(input, rawValue)
         if (value === undefined && !remark && entries.length >= 2)
           result.errors.push(
             makeIssue(
@@ -1031,7 +1101,10 @@ function parseMulti(
     }
   }
   checkFlowAndVolume(input, result)
-  if (!result.series.length && !result.errors.length)
+  const needsDataError = input.historical
+    ? result.errors.length === 0
+    : result.errors.every((issue) => issue.severity === 'warning')
+  if (!result.series.length && needsDataError)
     result.errors.push(
       makeIssue(input, {}, 'NO_DATA', 'Le fichier ne contient aucune valeur.'),
     )

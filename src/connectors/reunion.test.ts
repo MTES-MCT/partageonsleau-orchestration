@@ -877,8 +877,170 @@ void test('seules les valeurs absentes sans remarque déclenchent un avertisseme
   delete workbook.Sheets['Data | T=autre'].C2
   assert.deepEqual(
     parse(workbook).errors.map((e) => [e.code, e.severity]),
-    [['MISSING_PARAMETER', 'warning']],
+    [
+      ['MISSING_PARAMETER', 'warning'],
+      ['NO_DATA', 'error'],
+    ],
   )
+})
+
+void test('les onglets de fréquence illisible sont signalés sans retirer les mesures lisibles', () => {
+  for (const title of ['Data | T=', 'Data | T=typo']) {
+    const workbook = multi([
+      {parameter: 'pH', unit: 'autre', frequency: 'jour', values: [7]},
+    ])
+    workbook.SheetNames[1] = title
+    workbook.Sheets[title] = workbook.Sheets['Data | T=autre']
+    const result = parse(workbook)
+    assert.deepEqual(
+      result.errors.map((e) => [e.code, e.sheet]),
+      [['INVALID_SHEET_FREQUENCY', title]],
+    )
+    assert.equal(result.series[0].data[0].value, '7')
+    const history = parse(workbook, 'aep-zre', 'xlsx', true)
+    assert.deepEqual(history.errors, [])
+    assert.deepEqual(history.series, result.series)
+  }
+})
+
+void test('une remarque sans en-tête reste un texte et le contrôle indique la bonne cellule', () => {
+  const workbook = multi([{parameter: 'pH', unit: 'autre', values: [7]}])
+  const sheet = workbook.Sheets['Data | T=autre']
+  delete sheet.D12
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.cell]),
+    [['MISSING_REMARK_COLUMN', 'D12']],
+  )
+  assert.equal(result.series[0].data[0].remark, 'Remarque synthétique')
+  const historical = parse(workbook, 'aep-zre', 'xlsx', true)
+  assert.deepEqual(
+    historical.errors.map((e) => [e.code, e.cell]),
+    [
+      ['MISSING_REMARK_COLUMN', 'E12'],
+      ['MISSING_PARAMETER', 'D2'],
+    ],
+  )
+  assert.equal(historical.series[0].data[0].remark, undefined)
+})
+
+void test('une colonne déclarée sans mesure demande une explication sans fabriquer de valeurs', () => {
+  const workbook = multi(
+    [
+      {parameter: 'température', unit: '°C', frequency: 'jour', values: []},
+      {parameter: 'pH', unit: 'autre', frequency: 'jour', values: [7, 8, 7]},
+    ],
+    ['01/01/2026', '02/01/2026', '03/01/2026'],
+  )
+  const sheet = workbook.Sheets['Data | T=autre']
+  delete sheet.E13
+  delete sheet.E14
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.severity, e.cell]),
+    [
+      ['MISSING_REMARK', 'warning', 'C13'],
+      ['MISSING_REMARK', 'warning', 'C14'],
+    ],
+  )
+  assert.deepEqual(
+    result.series.map((s) => s.parameter),
+    ['pH'],
+  )
+  assert.deepEqual(
+    result.series[0].data.map((v) => v.value),
+    ['7', '8', '7'],
+  )
+  const history = parse(workbook, 'aep-zre', 'xlsx', true)
+  assert.deepEqual(history.errors, [])
+  assert.deepEqual(history.series, result.series)
+})
+
+void test('les onglets et colonnes ignorés ne créent pas de doublon avec une série valide', () => {
+  const column = {
+    parameter: 'température',
+    unit: '°C',
+    frequency: 'autre',
+    values: [21],
+  }
+  const workbook = multi([column])
+  const add = (name: string, frequency: string, value: number) => {
+    const sheet = multi([{...column, frequency, values: [value]}]).Sheets[
+      'Data | T=autre'
+    ]
+    XLSX.utils.book_append_sheet(workbook, sheet, name)
+  }
+  add('Data | T=1 minute', 'minute', 22)
+  const rejected = parse(workbook)
+  assert.deepEqual(
+    rejected.errors.map((e) => [e.code, e.severity]),
+    [
+      ['INVALID_FREQUENCY', 'warning'],
+      ['UNSUPPORTED_TAB', 'warning'],
+      ['NO_DATA', 'error'],
+    ],
+  )
+  add('Data | T=jour', 'jour', 23)
+  add('Data | T=1 jour', 'jour', 24)
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.series.map((s) => s.data[0].value),
+    ['23'],
+  )
+  assert.deepEqual(
+    result.errors.map((e) => e.code),
+    ['INVALID_FREQUENCY', 'UNSUPPORTED_TAB', 'DUPLICATE_FREQUENCY'],
+  )
+  assert.ok(result.errors.every((e) => e.severity === 'warning'))
+  const history = parse(workbook, 'aep-zre', 'xlsx', true)
+  assert.deepEqual(
+    history.series.map((s) => s.data[0].value),
+    ['21', '22', '23', '24'],
+  )
+  assert.equal(
+    history.errors.filter((e) => e.code === 'DUPLICATE_PARAMETER').length,
+    3,
+  )
+})
+
+void test('le signe moins du modèle garde son sens selon les bornes du paramètre', () => {
+  const workbook = multi([
+    {parameter: 'niveau d’eau', unit: 'm NGR', values: ['−200']},
+    {parameter: 'volume prélevé', unit: 'm³', values: ['−5']},
+  ])
+  const result = parse(workbook)
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.cell]),
+    [['INVALID_VALUE', 'D13']],
+  )
+  assert.equal(result.series[0].data[0].value, '-200')
+  assert.equal(result.series[0].data[0].metadata.rawValue, '−200')
+  const history = parse(workbook, 'aep-zre', 'xlsx', true)
+  assert.equal(history.series.length, 0)
+  assert.deepEqual(
+    history.errors.map((e) => e.cell),
+    ['C13', 'D13'],
+  )
+})
+
+void test('le camion signale un volume sans intitulé après L et ignore les colonnes vides', () => {
+  const workbook = camion([['01/02/2026', 3]])
+  const sheet = workbook.Sheets.Volumes
+  sheet.M4 = {t: 'n', v: 0}
+  sheet['!ref'] = 'A1:O4'
+  const result = parse(workbook, 'camion-citerne')
+  assert.deepEqual(
+    result.errors.map((e) => [e.code, e.cell]),
+    [['INVALID_POINT_HEADER', 'M3']],
+  )
+  assert.equal(result.series[0].data[0].value, '3')
+  const history = parse(workbook, 'camion-citerne', 'xlsx', true)
+  assert.deepEqual(history.errors, [])
+  assert.deepEqual(history.series, result.series)
+  sheet.M3 = {t: 's', v: '423 Source des Allemands'}
+  const valid = parse(workbook, 'camion-citerne')
+  assert.deepEqual(valid.errors, [])
+  assert.equal(valid.series[1].data[0].value, '0')
 })
 
 void test('les onglets ignorés et la fréquence autre génèrent des avertissements', () => {
