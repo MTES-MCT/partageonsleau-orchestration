@@ -7,6 +7,7 @@ import type {BookType, WorkBook} from 'xlsx'
 import XLSX from './xlsx.js'
 import {
   parseReunionFile,
+  reunionAssociatedPoints,
   reunionConnectorName,
   getReunionDiagnostics,
 } from './reunion.js'
@@ -540,6 +541,46 @@ void test('les colonnes de points répétées ne sont pas additionnées arbitrai
       .length,
     2,
   )
+})
+void test('le suivi commun en B4 reste informatif sur chaque série, sans nouvelle mesure', () => {
+  const workbook = multi([
+    {parameter: 'volume restitué', unit: 'm3', values: [20]},
+    {parameter: 'volume prélevé', unit: 'm3', values: [0]},
+  ])
+  const before = parse(workbook)
+  assert.equal(before.series.length, 2)
+  const sheet = workbook.Sheets['A LIRE']
+  sheet['!ref'] = 'A1:B4'
+  sheet.B4 = {t: 's', v: '413 | Deuxième captage\n414 | Troisième captage'}
+  for (const historical of [false, true]) {
+    const result = parse(workbook, 'aep-zre', 'xlsx', historical)
+    assert.equal(result.series.length, 2)
+    for (const [i, series] of result.series.entries()) {
+      assert.equal(series.pointPrelevement, 'reunion:DEP-974:point:412')
+      assert.equal(series.seriesKey, before.series[i].seriesKey)
+      assert.deepEqual(series.data, before.series[i].data)
+      assert.deepEqual(series.metadata.associatedPoints, [
+        '413 | Deuxième captage',
+        '414 | Troisième captage',
+      ])
+    }
+  }
+  delete sheet.B3
+  const missing = parse(workbook)
+  assert.equal(missing.series[0].pointPrelevement, '')
+  assert.ok(missing.errors.some((e) => e.code === 'UNRESOLVED_POINT'))
+})
+void test('B4 accepte les listes et élimine les doublons et le point principal', () => {
+  assert.deepEqual(
+    reunionAssociatedPoints(
+      '412 | Captage',
+      'Sans numéro, 413 | A, 414 | B      415 | C;0413 | Bis\n412 | Nom',
+    ),
+    ['Sans numéro', '413 | A', '414 | B', '415 | C'],
+  )
+  for (const value of [undefined, '', 0, '0', '412 | Captage']) {
+    assert.deepEqual(reunionAssociatedPoints('412 | Captage', value), [])
+  }
 })
 void test('un PP manquant garde les valeurs pour association explicite', () => {
   const workbook = multi([

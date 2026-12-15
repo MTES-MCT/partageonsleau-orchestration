@@ -103,6 +103,30 @@ function sourcePoint(value: unknown): string | undefined {
     ? `reunion:DEP-974:point:${BigInt(match[1]).toString()}`
     : undefined
 }
+// B4 documents a shared reading. Only B3 determines the owner of the
+// series, even if the primary reference is missing or cannot be resolved.
+export function reunionAssociatedPoints(
+  primary: unknown,
+  associated: unknown,
+): string[] {
+  const raw = text(associated)
+  if (!raw) return []
+  const seen = new Set([
+    sourcePoint(primary) ?? normalizeReunionText(text(primary)),
+  ])
+  const labels: string[] = []
+  for (const part of raw.split(
+    /(?:[;\n\r]+|,\s*(?=\d+\s*\|)|(?<!\s)\s{2,}(?=\d+\s*\|))/u,
+  )) {
+    const label = part.trim().replace(/\s+/gu, ' ')
+    if (!label || /^0+(?:\s*[|-].*)?$/.test(label)) continue
+    const key = sourcePoint(label) ?? normalizeReunionText(label)
+    if (seen.has(key)) continue
+    seen.add(key)
+    labels.push(label)
+  }
+  return labels
+}
 function seriesKey(
   input: ReunionFileInput,
   sheet: string,
@@ -586,6 +610,14 @@ function parseMulti(
     ? cellValue(workbook.Sheets[metadataName], 3, 2)
     : undefined
   const point = sourcePoint(rawPoint)
+  const associatedCell = metadataName
+    ? (workbook.Sheets[metadataName].B4 as
+        {v?: unknown; t?: string} | undefined)
+    : undefined
+  const associatedPoints = reunionAssociatedPoints(
+    rawPoint,
+    associatedCell?.t === 'e' ? undefined : associatedCell?.v,
+  )
   if (!metadataName)
     result.errors.push(
       makeIssue(
@@ -984,6 +1016,7 @@ function parseMulti(
         originalParameter,
         originalValueType,
         originalPoint: text(rawPoint),
+        ...(associatedPoints.length > 0 && {associatedPoints}),
         detailPointSuivi: detail,
         profondeur: depth ?? text(depthRaw),
         commentaire: text(cellValue(sheet, 10, column)),
