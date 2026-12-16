@@ -2,6 +2,7 @@ import {Buffer} from 'node:buffer'
 import {createHmac, timingSafeEqual} from 'node:crypto'
 import express from 'express'
 import {rateLimit} from 'express-rate-limit'
+import {createValidationHandler} from './declaration-validation.js'
 
 type Options = {
   secret: string | undefined
@@ -29,6 +30,8 @@ export function createDeclarationWebhook({
     legacyHeaders: false,
     message: {ok: false, error: 'Too many webhook requests'},
   })
+
+  app.post('/validate', limiter, createValidationHandler(secret))
 
   app.post(
     '/',
