@@ -582,6 +582,36 @@ void test('B4 accepte les listes et élimine les doublons et le point principal'
     assert.deepEqual(reunionAssociatedPoints('412 | Captage', value), [])
   }
 })
+void test('B5 complète chaque série sans remplacer le commentaire de la colonne ni celui du relevé', () => {
+  const workbook = multi([
+    {parameter: 'volume restitué', unit: 'm3', values: [20]},
+    {parameter: 'volume prélevé', unit: 'm3', values: [0]},
+  ])
+  workbook.Sheets['Data | T=autre'].C10 = {t: 's', v: 'Sonde aval'}
+  const sheet = workbook.Sheets['A LIRE']
+  sheet['!ref'] = 'A1:B5'
+  const before = parse(workbook)
+  const operatingRemark = 'Pompe en panne.\nIntervention le 12.'
+  sheet.B5 = {t: 's', v: `  ${operatingRemark}  `}
+  for (const historical of [false, true]) {
+    const result = parse(workbook, 'aep-zre', 'xlsx', historical)
+    assert.equal(result.series.length, 2)
+    for (const [i, series] of result.series.entries()) {
+      assert.equal(series.metadata.operatingRemark, operatingRemark)
+      assert.equal(series.metadata.commentaire, i === 0 ? 'Sonde aval' : '')
+      assert.equal(series.seriesKey, before.series[i].seriesKey)
+      assert.deepEqual(series.data, before.series[i].data)
+      assert.equal(series.data[0].remark, 'Remarque synthétique')
+    }
+  }
+  for (const cell of [
+    {t: 's', v: '   '},
+    {t: 'e', v: 7},
+  ]) {
+    sheet.B5 = cell
+    assert.equal(parse(workbook).series[0].metadata.operatingRemark, undefined)
+  }
+})
 void test('un PP manquant garde les valeurs pour association explicite', () => {
   const workbook = multi([
     {parameter: 'volume restitué', unit: 'm3', values: [20]},

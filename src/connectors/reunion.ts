@@ -77,6 +77,10 @@ function cellValue(sheet: WorkSheet, row: number, column: number): unknown {
     {v?: unknown; t?: string} | undefined
   return cell?.t === 'e' ? 'Erreur Excel' : cell?.v
 }
+function optionalNote(sheet: WorkSheet | undefined, address: 'B4' | 'B5') {
+  const cell = sheet?.[address] as {v?: unknown; t?: string} | undefined
+  return cell?.t === 'e' ? '' : text(cell?.v)
+}
 function text(value: unknown): string {
   if (value instanceof Date) return value.toISOString()
   return typeof value === 'string' ||
@@ -606,18 +610,14 @@ function parseMulti(
   const metadataName = workbook.SheetNames.find(
     (name) => normalizeReunionText(name).replaceAll('_', ' ') === 'a lire',
   )
-  const rawPoint = metadataName
-    ? cellValue(workbook.Sheets[metadataName], 3, 2)
-    : undefined
+  const metadataSheet = metadataName ? workbook.Sheets[metadataName] : undefined
+  const rawPoint = metadataSheet ? cellValue(metadataSheet, 3, 2) : undefined
   const point = sourcePoint(rawPoint)
-  const associatedCell = metadataName
-    ? (workbook.Sheets[metadataName].B4 as
-        {v?: unknown; t?: string} | undefined)
-    : undefined
   const associatedPoints = reunionAssociatedPoints(
     rawPoint,
-    associatedCell?.t === 'e' ? undefined : associatedCell?.v,
+    optionalNote(metadataSheet, 'B4'),
   )
+  const operatingRemark = optionalNote(metadataSheet, 'B5')
   if (!metadataName)
     result.errors.push(
       makeIssue(
@@ -1017,6 +1017,7 @@ function parseMulti(
         originalValueType,
         originalPoint: text(rawPoint),
         ...(associatedPoints.length > 0 && {associatedPoints}),
+        ...(operatingRemark && {operatingRemark}),
         detailPointSuivi: detail,
         profondeur: depth ?? text(depthRaw),
         commentaire: text(cellValue(sheet, 10, column)),
