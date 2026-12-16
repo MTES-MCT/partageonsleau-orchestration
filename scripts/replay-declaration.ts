@@ -128,6 +128,13 @@ async function main() {
 
   const result = await processDeclaration(options.declarationIdentifier)
 
+  if (result.withdrawn) {
+    console.log(
+      `[replay-declaration] Déclaration retirée : ${result.declarationId}`,
+    )
+    return
+  }
+
   console.log(
     `[replay-declaration] OK declaration=${result.declarationId}, code=${result.declarationCode ?? 'n/a'}, series=${result.seriesCount}, errors=${result.errorCount}`,
   )

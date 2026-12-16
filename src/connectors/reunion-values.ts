@@ -62,6 +62,11 @@ export function reunionDate(
     return value.toISOString().slice(0, 10)
   if (typeof value !== 'string') return undefined
   let text = value.trim().replace(/['’]+$/, '')
+  // French exports may pad just the day or just the month. Normalize only
+  // the widths, then validate the exact calendar date in day/month order.
+  const numeric = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?=$| )/.exec(text)
+  if (numeric)
+    text = `${numeric[1].padStart(2, '0')}/${numeric[2].padStart(2, '0')}/${numeric[3]}${text.slice(numeric[0].length)}`
   const months = [
     'janvier',
     'fevrier',
@@ -85,11 +90,10 @@ export function reunionDate(
     text,
     [
       'YYYY-MM-DD',
-      'D/M/YYYY',
       'DD/MM/YYYY',
       'D-M-YYYY',
       'YYYY/MM/DD',
-      'D/M/YYYY HH:mm:ss',
+      'DD/MM/YYYY HH:mm:ss',
     ],
     true,
   )
@@ -128,7 +132,17 @@ export function reunionFrequency(value: string): string | undefined {
     instant: ['instant', 'instantanee', 'instantaneous'],
     '1 second': ['seconde', '1seconde', 'second', '1second'],
     '1 minute': ['minute', '1minute'],
-    '15 minutes': ['15minutes', '15min', '15mn', '15m', '15_minutes'],
+    '15 minutes': [
+      "quartd'heure",
+      "1quartd'heure",
+      '15minutes',
+      '15minute',
+      '15mins',
+      '15min',
+      '15mn',
+      '15m',
+      '15_minutes',
+    ],
     '1 hour': ['heure', '1heure', 'hour', '1hour'],
     '6 hours': ['6heures', '6hours'],
     '1 day': ['jour', '1jour', 'day', '1day'],

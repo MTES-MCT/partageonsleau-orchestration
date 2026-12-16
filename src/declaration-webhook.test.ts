@@ -58,3 +58,69 @@ void test('limite les échecs avant le traitement, accepte les envois signés et
   assert.equal((await send('192.0.2.2', valid)).status, 202)
   assert.deepEqual(calls, Array(5).fill('test'))
 })
+
+void test('prévalide un classeur signé sans créer de tâche et lie le format à la signature', async (t) => {
+  const secret = 'validation-tests-only'
+  const app = createDeclarationWebhook({
+    secret,
+    behindProxy: false,
+    enqueue: () => assert.fail('Validation sans effet de bord'),
+  })
+  const server = app.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve())
+      }),
+  )
+  const {port} = server.address() as AddressInfo
+  const send = async (
+    type: string,
+    signature: string,
+    body: Uint8Array<ArrayBuffer>,
+  ) =>
+    fetch(`http://127.0.0.1:${port}/validate?type=${type}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-PLE-Signature': signature,
+      },
+      body,
+    })
+  const {default: XLSX} = await import('./connectors/xlsx.js')
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(
+    workbook,
+    XLSX.utils.aoa_to_sheet([
+      [],
+      [],
+      ['Date', '412 Riv. St Denis La Colline'],
+      ['01/01/2026', -1],
+    ]),
+    'Volumes',
+  )
+  const file = new Uint8Array(
+    XLSX.write(workbook, {bookType: 'xlsx', type: 'array'}) as ArrayBuffer,
+  )
+  const type = 'reunion_camion_citerne'
+  const signature = createHmac('sha256', secret)
+    .update(type + '\n')
+    .update(file)
+    .digest('hex')
+  assert.equal((await send(type, '', file)).status, 401)
+  assert.equal((await send('reunion_multi_param', signature, file)).status, 401)
+  assert.equal((await send(type, signature, new Uint8Array([0]))).status, 401)
+  const response = await send(type, signature, file)
+  assert.equal(response.status, 200)
+  const result = (await response.json()) as {
+    version: string
+    errors: Record<string, unknown>[]
+  }
+  assert.equal(result.version, '2.0.0')
+  assert.equal(result.errors[0].cell, 'B4')
+  assert.equal(result.errors[0].severity, 'error')
+  assert.equal(result.errors[0].code, 'INVALID_VALUE')
+  assert.ok(!('rawValue' in result.errors[0]))
+  assert.ok(!('filename' in result.errors[0]))
+})

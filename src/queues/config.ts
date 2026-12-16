@@ -7,6 +7,11 @@ export const JOBS = [
     cron: '0 0 3 * * *',
   },
   {
+    name: 'pull-gidaf-pdo',
+    cron: '0 15 5 * * *',
+    timeZone: 'Europe/Paris',
+  },
+  {
     name: 'process-declaration',
   },
   {

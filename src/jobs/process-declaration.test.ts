@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import process from 'node:process'
 import test from 'node:test'
 import {
   buildPointsForDetectedSourceIds,
   metricToLegacySeries,
+  processDeclaration,
   resolveConnectorName,
   resolveSourcePointId,
   type DeclarationPoint,
@@ -113,4 +115,92 @@ void test('la conversion des séries transmet le code sans déduire une exploita
   assert.equal(series?.countingCode, '001')
   assert.equal(series?.exploitationId, undefined)
   assert.equal(series?.data[0].value, 10)
+})
+
+void test('seul le retrait confirmé par le service de traitement termine le job', async (t) => {
+  const values: Record<string, string> = {
+    PLE_BASE_URL: 'https://api.example.test',
+    CLIENT_ID: 'test',
+    CLIENT_SECRET: 'test',
+  }
+  for (const [key, value] of Object.entries(values)) {
+    const original = process.env[key]
+    process.env[key] = value
+    t.after(() => {
+      if (original === undefined) delete process.env[key]
+      else process.env[key] = original
+    })
+  }
+  const apiError = (code: string, status = 410) =>
+    Response.json({data: {code}}, {status})
+  const withdrawn = () => apiError('DECLARATION_WITHDRAWN')
+  const token = () => Response.json({accessToken: 'test-token'})
+  const ctx = (type: string, files: unknown[] = []) =>
+    Response.json({
+      success: true,
+      data: {
+        id: 'declaration-test',
+        declarantUserId: 'owner',
+        type,
+        files,
+        points: [],
+      },
+    })
+  const responses: Response[] = []
+  t.mock.method(globalThis, 'fetch', () => {
+    const response = responses.shift()
+    assert.ok(response, 'Appel réseau inattendu')
+    return Promise.resolve(response)
+  })
+  responses.push(token(), withdrawn())
+  assert.equal((await processDeclaration('declaration-test')).withdrawn, true)
+  for (const type of ['template_file', 'reunion_multi_param']) {
+    responses.push(token(), ctx(type), withdrawn())
+    assert.equal((await processDeclaration('declaration-test')).withdrawn, true)
+  }
+  for (const reply of [
+    apiError('OTHER'),
+    new Response('Gone', {status: 410}),
+    apiError('DECLARATION_WITHDRAWN', 403),
+  ]) {
+    responses.push(token(), reply)
+    await assert.rejects(
+      processDeclaration('declaration-test'),
+      /context failed with status/,
+    )
+  }
+  responses.push(token(), ctx('template_file'), apiError('OTHER'))
+  await assert.rejects(
+    processDeclaration('declaration-test'),
+    /ingest failed with status 410/,
+  )
+  responses.push(withdrawn())
+  await assert.rejects(
+    processDeclaration('declaration-test'),
+    /auth failed with status 410/,
+  )
+  const file = {
+    id: 'file',
+    type: 'file',
+    filename: 'test.csv',
+    url: 'https://files.example.test/test',
+  }
+  responses.push(
+    token(),
+    ctx('template_file', [file]),
+    withdrawn(),
+    new Response(null, {status: 204}),
+  )
+  await assert.rejects(
+    processDeclaration('declaration-test'),
+    /Download failed/,
+  )
+  responses.push(
+    token(),
+    ctx('template_file', [file]),
+    new Response(null, {status: 404}),
+    withdrawn(),
+  )
+  assert.equal((await processDeclaration('declaration-test')).withdrawn, true)
+  assert.equal(responses.length, 0)
 })
