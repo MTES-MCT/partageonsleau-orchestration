@@ -7,6 +7,7 @@ import type {BookType, WorkBook} from 'xlsx'
 import XLSX from './xlsx.js'
 import {
   parseReunionFile,
+  readHistoricalReunionColumns,
   reunionAssociatedPoints,
   reunionConnectorName,
   getReunionDiagnostics,
@@ -84,6 +85,79 @@ function parse(
     typeCode,
   })
 }
+void test('multicolumn headers retain notes even without measurements or rows', () => {
+  const workbook = multi(
+    [
+      {parameter: 'volume prélevé', unit: 'm³', values: [0]},
+      {parameter: 'température', unit: '°C', values: []},
+    ],
+    ['01/09/2026'],
+  )
+  const sheet = workbook.Sheets['Data | T=autre']
+  XLSX.utils.sheet_add_aoa(
+    sheet,
+    [
+      ['Compteur amont'],
+      [0],
+      [46266],
+      ['30/09/2026'],
+      ['Suivi A', 'Sans mesure'],
+    ],
+    {origin: 'C6'},
+  )
+  XLSX.utils.book_append_sheet(
+    workbook,
+    XLSX.utils.aoa_to_sheet([
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [null, null, 'Relève terrain mensuelle'],
+    ]),
+    'Data | T=jour',
+  )
+  for (const historical of [false, true]) {
+    const result = parse(workbook, 'aep-zre', 'xlsx', historical)
+    assert.equal(result.series.length, 1, JSON.stringify(result.errors))
+    assert.equal(result.nativeColumns?.length, 3)
+    assert.deepEqual(
+      readHistoricalReunionColumns(
+        XLSX.write(workbook, {type: 'buffer', bookType: 'xlsx'}) as Buffer,
+      ),
+      result.nativeColumns,
+    )
+    assert.deepEqual(result.nativeColumns?.[0], {
+      sheet: 'Data | T=autre',
+      column: 3,
+      originalParameter: 'volume prélevé',
+      originalValueType: 'valeur brute',
+      frequency: '1 mois',
+      unit: 'm³',
+      detailPointSuivi: 'Compteur amont',
+      profondeur: '0',
+      dateDebut: '2026-09-01',
+      dateFin: '2026-09-30',
+      commentaire: 'Suivi A',
+      hasValues: true,
+    })
+    assert.equal(result.nativeColumns?.[1].commentaire, 'Sans mesure')
+    assert.equal(result.nativeColumns?.[1].hasValues, false)
+    assert.equal(
+      result.nativeColumns?.[2].commentaire,
+      'Relève terrain mensuelle',
+    )
+    assert.equal(result.nativeColumns?.[2].hasValues, false)
+    assert.ok(
+      !JSON.stringify(getReunionDiagnostics(result)).includes('Suivi A'),
+    )
+  }
+})
+
 function camion(values: unknown[][]): WorkBook {
   const workbook = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(

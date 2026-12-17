@@ -37,7 +37,29 @@ export type ReunionParseError = {
   rawValue?: string
 }
 
+/** Source headers (rows 2–10), including annotations on unmeasured columns. */
+export type NativeColumn = {
+  sheet: string
+  column: number
+  originalParameter: string
+  originalValueType: string
+  frequency: string
+  unit: string
+  detailPointSuivi: string
+  profondeur: string
+  dateDebut: string
+  dateFin: string
+  commentaire: string
+  hasValues: boolean
+}
+
+export type NativeFileDescription = {
+  fileId: string
+  columns: NativeColumn[]
+}
+
 export type ReunionParseResult = {
   series: NativeSeries[]
   errors: ReunionParseError[]
+  nativeColumns?: NativeColumn[]
 }

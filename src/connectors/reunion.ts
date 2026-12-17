@@ -10,6 +10,7 @@ import {
   type ParsedPointPayload,
 } from './types.js'
 import type {
+  NativeColumn,
   NativeSeries,
   NativeSeriesValue,
   ReunionParseError,
@@ -583,7 +584,25 @@ function checkFlowAndVolume(
   }
 }
 
-function collectMeasurements(sheet: WorkSheet, remarkColumn?: number) {
+// Some templates copy date/time formulas far beyond the last reading. Excel
+// caches them as numeric zeros. Never ignore a reading (including 0), a note,
+// a literal date, or a gap inside the data.
+function isUnusedTemplateRow(sheet: WorkSheet, row: number): boolean {
+  const date = sheet['A' + row] as {f?: string; v?: unknown} | undefined
+  if (!date?.f || date.v !== 0) return false
+  const time = sheet['B' + row] as {f?: string; v?: unknown} | undefined
+  if (!isBlank(cellValue(sheet, row, 2)) && !(time?.f && time.v === 0))
+    return false
+  for (let col = 3; col <= 10; col++)
+    if (!isBlank(cellValue(sheet, row, col))) return false
+  return true
+}
+
+function collectMeasurements(
+  sheet: WorkSheet,
+  remarkColumn: number | undefined,
+  trimTemplate: boolean,
+) {
   // Some templates have styles on a million empty rows. Only inspect actual cells.
   const rows = new Set<number>(),
     columns = new Set<number>()
@@ -596,10 +615,87 @@ function collectMeasurements(sheet: WorkSheet, remarkColumn?: number) {
     rows.add(row)
     if (col >= 3 && col <= 9 && col !== remarkColumn) columns.add(col)
   }
+  const sortedRows = [...rows].sort((a, b) => a - b)
+  if (trimTemplate) {
+    while (sortedRows.length && isUnusedTemplateRow(sheet, sortedRows.at(-1)!))
+      sortedRows.pop()
+  }
   return {
-    rows: [...rows].sort((a, b) => a - b),
+    rows: sortedRows,
     columns: [...columns].sort((a, b) => a - b),
   }
+}
+
+function describeSheet(
+  sheet: WorkSheet,
+  sheetName: string,
+  date1904: boolean,
+  remarkColumn: number | undefined,
+  measured: number[],
+): NativeColumn[] {
+  const descriptions: NativeColumn[] = []
+  for (let column = 3; column <= 9; column++) {
+    if (column === remarkColumn) continue
+    const read = (row: number) => text(cellValue(sheet, row, column))
+    const date = (row: number) =>
+      reunionDate(cellValue(sheet, row, column), date1904) ?? read(row)
+    const description = {
+      sheet: sheetName,
+      column,
+      originalParameter: read(2),
+      originalValueType: read(3),
+      frequency: read(4),
+      unit: read(5),
+      detailPointSuivi: read(6),
+      profondeur: read(7),
+      dateDebut: date(8),
+      dateFin: date(9),
+      commentaire: read(10),
+      hasValues: measured.includes(column),
+    }
+    // The model can prefill the frequency alone on unused columns.
+    if (
+      description.hasValues ||
+      description.originalParameter ||
+      description.originalValueType ||
+      description.unit ||
+      description.detailPointSuivi ||
+      description.profondeur ||
+      description.dateDebut ||
+      description.dateFin ||
+      description.commentaire
+    )
+      descriptions.push(description)
+  }
+  return descriptions
+}
+
+function dataSheets(workbook: WorkBook) {
+  return workbook.SheetNames.filter((name) =>
+    /^data\s*\|\s*t\s*=/i.test(normalizeReunionText(name).replaceAll('_', ' ')),
+  )
+}
+
+/** Offline DN backfill. Do not construct, validate or publish new readings. */
+export function readHistoricalReunionColumns(buffer: Buffer): NativeColumn[] {
+  const workbook = XLSX.read(buffer, {
+    type: 'buffer',
+    cellDates: false,
+    cellFormula: false,
+    cellText: false,
+    cellHTML: false,
+  })
+  const date1904 = workbook.Workbook?.WBProps?.date1904 === true
+  return dataSheets(workbook).flatMap((name) => {
+    const sheet = workbook.Sheets[name]
+    let remarkColumn: number | undefined
+    for (let col = 3; col <= 10; col++) {
+      if (normalizeReunionText(text(cellValue(sheet, 12, col))) === 'remarque')
+        remarkColumn = col
+    }
+    const {columns} = collectMeasurements(sheet, remarkColumn, false)
+    return describeSheet(sheet, name, date1904, remarkColumn, columns)
+  })
 }
 
 function parseMulti(
@@ -648,9 +744,7 @@ function parseMulti(
       ),
     )
   }
-  const sheetNames = workbook.SheetNames.filter((name) =>
-    /^data\s*\|\s*t\s*=/i.test(normalizeReunionText(name).replaceAll('_', ' ')),
-  )
+  const sheetNames = dataSheets(workbook)
   if (!sheetNames.length)
     result.errors.push(
       makeIssue(input, {}, 'NO_DATA_SHEET', 'Aucun onglet Data | T=… trouvé.'),
@@ -678,7 +772,19 @@ function parseMulti(
     const missingRemark = !remarkColumn || remarkColumn <= lastParameterColumn
     if (missingRemark && lastParameterColumn > 2)
       remarkColumn = lastParameterColumn + 1
-    const {rows, columns} = collectMeasurements(sheet, remarkColumn)
+    const {rows, columns} = collectMeasurements(
+      sheet,
+      remarkColumn,
+      !input.historical && !date1904,
+    )
+    const descriptions = describeSheet(
+      sheet,
+      sheetName,
+      date1904,
+      remarkColumn,
+      columns,
+    )
+    if (descriptions.length) (result.nativeColumns ??= []).push(...descriptions)
     if (!rows.length) continue
     const tabTitle = normalizeReunionText(
       sheetName.split('=').slice(1).join('=').replaceAll('_', ' '),
@@ -1210,7 +1316,8 @@ export function parseReunionFile(input: ReunionFileInput): ReunionParseResult {
     workbook = XLSX.read(input.buffer, {
       type: 'buffer',
       cellDates: false,
-      cellFormula: false,
+      // Keep formula provenance for detecting unused rows. Nothing is evaluated.
+      cellFormula: !input.historical && MULTI_TYPES.includes(input.typeCode),
       cellText: false,
       cellHTML: false,
     })

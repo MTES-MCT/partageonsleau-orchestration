@@ -4,7 +4,11 @@ import {
   reunionConnectorName,
   REUNION_PARSER_VERSION,
 } from '../connectors/reunion.js'
-import type {NativeSeries} from '../connectors/reunion-types.js'
+import type {
+  NativeFileDescription,
+  NativeSeries,
+  ReunionParseResult,
+} from '../connectors/reunion-types.js'
 import {
   REUNION_BATCH_MAX_BYTES,
   REUNION_BATCH_TRANSPORT_VERSION,
@@ -97,6 +101,7 @@ type LegacySeries = {
 type LegacyIngestionPayload = {
   conflictPolicy: ConflictPolicy
   nativeTemporal?: boolean
+  nativeFiles?: NativeFileDescription[]
   batch?: {id: string; index: number; total: number}
   series: Array<LegacySeries | NativeSeries>
 }
@@ -825,6 +830,7 @@ export async function runConnectorForDeclaration(parameters: {
   // when no point could be discovered. The API performs authorised association.
   if (connectorName.startsWith('reunion_')) {
     const series: NativeSeries[] = []
+    const nativeFiles: NativeFileDescription[] = []
     for (const file of selectFilesForConnector({
       declarationType: declaration.type,
       files: localFiles,
@@ -837,6 +843,8 @@ export async function runConnectorForDeclaration(parameters: {
           typeCode: declaration.type,
         })
         series.push(...result.series)
+        if (result.nativeColumns?.length)
+          nativeFiles.push({fileId: file.id, columns: result.nativeColumns})
         errors.push(...result.errors)
       } catch {
         errors.push({
@@ -852,6 +860,7 @@ export async function runConnectorForDeclaration(parameters: {
       errors,
       data: {
         nativeTemporal: true,
+        ...(nativeFiles.length && {nativeFiles}),
         conflictPolicy: ConflictPolicy.SKIP_NEW_CHUNK,
         series,
       },
@@ -1079,7 +1088,9 @@ export async function processNativeDeclarationFiles(
       try {
         // A failed download or oversized single series aborts preparation before
         // any API write. Previously accepted data and archived originals remain.
-        let parsed: {series: NativeSeries[]; errors: unknown[]}
+        let parsed: Pick<ReunionParseResult, 'series' | 'nativeColumns'> & {
+          errors: unknown[]
+        }
         if (file) {
           localFile = await downloadFile({file, directory})
           parsed = parse({
@@ -1103,6 +1114,10 @@ export async function processNativeDeclarationFiles(
         parts.push(
           ...(await spoolNativeFileParts({
             ...parsed,
+            description:
+              file && parsed.nativeColumns?.length
+                ? {fileId: file.id, columns: parsed.nativeColumns}
+                : undefined,
             directory: spoolDirectory,
             fileIndex,
           })),

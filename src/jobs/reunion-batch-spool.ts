@@ -2,7 +2,10 @@ import {Buffer} from 'node:buffer'
 import {createHash} from 'node:crypto'
 import path from 'node:path'
 import {writeFile} from 'node:fs/promises'
-import type {NativeSeries} from '../connectors/reunion-types.js'
+import type {
+  NativeFileDescription,
+  NativeSeries,
+} from '../connectors/reunion-types.js'
 import {ConflictPolicy} from '../connectors/types.js'
 
 export const REUNION_BATCH_TARGET_BYTES = 16 * 1024 * 1024
@@ -23,6 +26,7 @@ export type NativeSpoolPayload = {
     nativeTemporal: true
     conflictPolicy: ConflictPolicy
     batch?: {id: string; index: number; total: number}
+    nativeFiles?: NativeFileDescription[]
     series: NativeSeries[]
   }
 }
@@ -39,21 +43,27 @@ const EMPTY_BYTES = Buffer.byteLength(prefix + middle + suffix)
 export async function spoolNativeFileParts({
   series,
   errors,
+  description,
   directory,
   fileIndex,
 }: {
   series: NativeSeries[]
   errors: unknown[]
+  description?: NativeFileDescription
   directory: string
   fileIndex: number
 }): Promise<NativeSpoolPart[]> {
   const parts: NativeSpoolPart[] = []
   let seriesJson: string[] = []
   let errorsJson: string[] = []
-  let bodyBytes = EMPTY_BYTES
+  // Keep the headers once per file, outside the series revision hashes.
+  let trailer = description
+    ? '],"nativeFiles":' + JSON.stringify([description]) + '}}'
+    : suffix
+  let bodyBytes = EMPTY_BYTES + Buffer.byteLength(trailer) - suffix.length
 
   async function flush(): Promise<void> {
-    const body = `${prefix}${errorsJson.join(',')}${middle}${seriesJson.join(',')}${suffix}`
+    const body = `${prefix}${errorsJson.join(',')}${middle}${seriesJson.join(',')}${trailer}`
     const bytes = Buffer.byteLength(body)
     if (bytes + BATCH_RESERVE_BYTES > REUNION_BATCH_MAX_BYTES)
       throw new Error('Une partie native dépasse la limite sûre de 48 MiB.')
@@ -71,6 +81,7 @@ export async function spoolNativeFileParts({
     })
     seriesJson = []
     errorsJson = []
+    trailer = suffix
     bodyBytes = EMPTY_BYTES
   }
 
@@ -88,7 +99,7 @@ export async function spoolNativeFileParts({
     const current = kind === 'series' ? seriesJson : errorsJson
     const commaBytes = current.length > 0 ? 1 : 0
     if (
-      (seriesJson.length > 0 || errorsJson.length > 0) &&
+      (seriesJson.length > 0 || errorsJson.length > 0 || trailer !== suffix) &&
       bodyBytes + bytes + commaBytes + BATCH_RESERVE_BYTES >
         REUNION_BATCH_TARGET_BYTES
     )

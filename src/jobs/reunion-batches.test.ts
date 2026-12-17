@@ -103,11 +103,36 @@ void test('native files are released one at a time and all parts are prepared be
               },
             ],
           }
-          return {series: [series], errors: []}
+          return {
+            series: [series],
+            errors: [],
+            nativeColumns: [
+              {
+                sheet: 'Data | T=jour',
+                column: 3,
+                originalParameter: 'autre',
+                originalValueType: '',
+                frequency: 'instant',
+                unit: 'autre',
+                detailPointSuivi: '',
+                profondeur: '',
+                dateDebut: '',
+                dateFin: '',
+                commentaire: input.fileId!,
+                hasValues: true,
+              },
+            ],
+          }
         },
         ingest: async ({result}) => {
           await assert.rejects(access(previousFile!), {code: 'ENOENT'})
           events.push(`ingest:${result.data?.batch?.index}`)
+          const description = result.data?.nativeFiles?.[0]
+          assert.ok(description)
+          assert.equal(
+            description.columns[0].commentaire,
+            'legacy-' + description.fileId,
+          )
           posted.push({
             batch: result.data?.batch,
             fileId: (result.data?.series[0] as NativeSeries).seriesKey,
