@@ -6,7 +6,7 @@ FROM alpine AS base
 RUN --mount=type=bind,from=node_archive,source=/node.tar.xz,target=/tmp/node.tar.xz \
     test "$(apk --print-arch)" = x86_64 \
     && apk upgrade --no-cache \
-    && apk add --no-cache libstdc++ libatomic 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' \
+    && apk add --no-cache 'busybox>=1.37.0-r34' libstdc++ libatomic 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' \
     && apk add --no-cache --virtual .extract-deps xz \
     && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
     && apk del .extract-deps \
